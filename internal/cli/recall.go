@@ -15,6 +15,7 @@ import (
 
 	"github.com/ggwhite/memory-mcp/internal/db"
 	"github.com/ggwhite/memory-mcp/internal/hook"
+	"github.com/ggwhite/memory-mcp/internal/obindex"
 	"github.com/ggwhite/memory-mcp/internal/obnote"
 
 	"github.com/spf13/cobra"
@@ -24,7 +25,9 @@ const (
 	recallTimeout     = 300 * time.Millisecond
 	recallMinRunes    = 4
 	recallSnippetRune = 60
-	recallNoteLimit   = 2
+	recallNoteLimit   = 3
+	// recallBodyMarker 加在內文命中的筆記路徑後面，跟檔名命中區分。
+	recallBodyMarker = "（內文）"
 	// recallMaxPromptRunes 訊息超過這麼多字時只取頭尾各一半切詞：貼長 log 時中段只會拖慢
 	// 逐筆比對，而提問可能在 log 前或後，頭尾都要留。
 	recallMaxPromptRunes = 500
@@ -123,13 +126,13 @@ func runRecallHook(stdin io.Reader, stdout, stderr io.Writer, timeout time.Durat
 		return recallMemories(ctx, open, prompt, parts, project, registered, in.SessionID)
 	})
 	// 登記過的工作專案不比對 Obsidian 筆記。
-	var noteCh <-chan outcome[[]string]
+	var noteCh <-chan outcome[[]noteHit]
 	if !registered {
-		noteCh = spawn(func() ([]string, error) { return recallNotes(ctx, prompt, parts, in.SessionID) })
+		noteCh = spawn(func() ([]noteHit, error) { return recallNotes(ctx, open, prompt, parts, in.SessionID) })
 	}
 
 	var memories []db.RecallResult
-	var notes []string
+	var notes []noteHit
 	pending := 1
 	if noteCh != nil {
 		pending++
@@ -165,12 +168,18 @@ func runRecallHook(stdin io.Reader, stdout, stderr io.Writer, timeout time.Durat
 		b.WriteString(db.CompactLine(r.Memory, recallSnippetRune, true))
 		b.WriteByte('\n')
 	}
-	for _, n := range notes {
-		b.WriteString("- 筆記 " + n + "\n")
+	paths := make([]string, len(notes))
+	for i, n := range notes {
+		paths[i] = n.path
+		b.WriteString("- 筆記 " + n.path)
+		if n.body {
+			b.WriteString(recallBodyMarker)
+		}
+		b.WriteByte('\n')
 	}
 	err := hook.AddInjected(in.SessionID, ids)
 	if err == nil {
-		err = hook.AddInjectedNotes(in.SessionID, notes)
+		err = hook.AddInjectedNotes(in.SessionID, paths)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "memory-mcp recall: save state: %v\n", err)
@@ -232,9 +241,15 @@ func recallMemories(ctx context.Context, open func() (*db.DB, error), prompt str
 	})
 }
 
-// recallNotes 比對 vault 筆記檔名，回傳顯示路徑（同時是去重 key）；vault 不存在回空。
-// 走訪比整體期限早 recallNoteMargin 放棄，逾時只略過筆記。
-func recallNotes(ctx context.Context, prompt string, parts []string, sessionID string) ([]string, error) {
+// noteHit 一筆筆記結果：顯示路徑（同時是去重 key）與是否為內文命中。
+type noteHit struct {
+	path string
+	body bool
+}
+
+// recallNotes 先比對 vault 筆記檔名，名額有剩再查 DB 的筆記內文索引；vault 不存在回空。
+// 走訪與內文查詢都比整體期限早 recallNoteMargin 放棄：走訪逾時回錯誤，內文查詢逾時只略過內文。
+func recallNotes(ctx context.Context, open func() (*db.DB, error), prompt string, parts []string, sessionID string) ([]noteHit, error) {
 	root, display, ok := obnote.Root()
 	if !ok {
 		return nil, nil
@@ -256,11 +271,48 @@ func recallNotes(ctx context.Context, prompt string, parts []string, sessionID s
 			exclude[e.Rel] = true
 		}
 	}
-	var out []string
+	var out []noteHit
 	for _, e := range obnote.Match(db.NewPromptTerms(prompt, parts...), entries, exclude, recallNoteLimit) {
-		out = append(out, display+"/"+e.Rel)
+		out = append(out, noteHit{path: display + "/" + e.Rel})
+		exclude[e.Rel] = true
 	}
-	return out, nil
+	if len(out) >= recallNoteLimit {
+		return out, nil
+	}
+	// 內文索引裡可能有不在 entries 的筆記（泛用檔名），已注入的一併排除。
+	for p := range seen {
+		if rel, ok := strings.CutPrefix(p, display+"/"); ok {
+			exclude[rel] = true
+		}
+	}
+	return append(out, recallNoteBodies(nctx, open, display, prompt, parts, exclude, recallNoteLimit-len(out))...), nil
+}
+
+// recallNoteBodies 查筆記內文索引，略過泛用檔名與 MEMORY_MCP_OB_EXCLUDE 的資料夾；
+// 開 DB 或查詢在 ctx 期限內沒完成、或出錯都回空，不影響檔名結果。
+func recallNoteBodies(ctx context.Context, open func() (*db.DB, error), display, prompt string, parts []string, exclude map[string]bool, limit int) []noteHit {
+	ch := spawn(func() ([]db.ObHit, error) {
+		d, err := open()
+		if err != nil {
+			return nil, err
+		}
+		defer d.Close()
+		return d.ObRecall(ctx, db.ObRecallOptions{
+			Prompt: prompt, Parts: parts, Exclude: exclude, Limit: limit,
+			ExcludePrefixes: obindex.ExcludeFromEnv(),
+			SkipPath:        obnote.GenericNote,
+		})
+	})
+	select {
+	case o := <-ch:
+		var out []noteHit
+		for _, h := range o.v {
+			out = append(out, noteHit{path: display + "/" + h.Path, body: true})
+		}
+		return out
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 var contextLineID = regexp.MustCompile(`(?m)^- #(\d+) `)

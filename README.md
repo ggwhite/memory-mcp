@@ -237,6 +237,7 @@ memory-mcp serve --http 127.0.0.1:8766   # MCP endpoint: http://127.0.0.1:8766/m
 | `memory_list` | Recent memories, optionally filtered by `type` and `since` (e.g. `7d`). |
 | `memory_delete` | Delete a memory by id. |
 | `memory_context` | Bounded index of global feedback plus a project's feedback, summaries, and til/knowledge. |
+| `ob_search` | Search Obsidian note bodies (see [Obsidian note hints](#claude-code-hooks)); returns note paths with an ~80-character snippet around the first match. Local DB only. |
 
 ### Memory types
 
@@ -298,7 +299,19 @@ Paths have `~` expanded, are cleaned, and have symlinks resolved; `~/work/my-app
 <details>
 <summary><b>Optional: Obsidian note hints</b></summary>
 
-When `cwd` is not in the prefix map (i.e. `home` or an unregistered directory), `recall --hook` also matches prompt terms against Markdown file and folder names in an Obsidian vault and appends up to 2 note paths. Set the vault with `MEMORY_MCP_OB`; if the directory does not exist, this step is skipped.
+When `cwd` is not in the prefix map (i.e. `home` or an unregistered directory), `recall --hook` also suggests notes from an Obsidian vault and appends up to 3 note paths. Set the vault with `MEMORY_MCP_OB`; if the directory does not exist, this step is skipped.
+
+1. **Names first.** Prompt terms are matched against Markdown file and folder names.
+2. **Then bodies.** Remaining slots are filled from a full-text index of note bodies (FTS5 trigram, same term extraction, bm25 ranking, and an "at least two separate parts of the prompt" threshold as memory recall). Body hits are marked `（內文）` after the path. Notes with generic names (`index`, `log`, `readme`, `agents`, `claude`, `summary`, `todo`) are never suggested from their body, just as they are skipped by name. Only paths are printed, never note text. No embeddings are called.
+
+The body index lives in the same SQLite database (`ob_notes`, `ob_notes_fts`) and is kept fresh incrementally: only files whose mtime or size changed are re-read, and deleted notes are removed. If any folder or file cannot be read during the walk (permissions, iCloud mid-sync), that run still updates changed notes but deletes nothing.
+
+- `memory-mcp ob-index` syncs it by hand and prints `scanned=… updated=… deleted=… ms=…`; `--full` re-reads every note and rebuilds the index.
+- `context --hook` (SessionStart) runs the same sync in parallel with its output, bounded to 1.5 s. Errors are ignored; a sync cut short keeps what it committed and finishes next time. `recall --hook` never syncs.
+
+Indexing skips hidden folders, `assets/`, `raw/`, and `index.md` / `log.md`. YAML frontmatter is stripped, but its `title`, `summary`, and `tags` values stay searchable. Each note is capped at 256 KB; unreadable files (for example iCloud placeholders) are skipped. To keep folders out of body search, set `MEMORY_MCP_OB_EXCLUDE` to comma-separated vault-relative folder prefixes (e.g. `Private,Journal/2024`). Prefixes match whole folder names, case-insensitively (`private` excludes `Private/` but not `PrivateNotes/`). Excluded notes are not indexed, are removed on the next sync if they were indexed before, and are also filtered out at query time by `recall --hook`, `ob-search`, and `ob_search`. File-name matching is not affected.
+
+For explicit lookups, `memory-mcp ob-search <query>` and the `ob_search` MCP tool return matching note paths with a one-line snippet. All space-separated words must appear (case-insensitive); words of 3+ characters use the FTS index, shorter ones a substring check.
 
 </details>
 
@@ -481,6 +494,10 @@ memory-mcp get 12 34
 memory-mcp timeline 12 --before 3 --after 3
 memory-mcp context --project my-app
 
+# Obsidian note bodies (see "Optional: Obsidian note hints")
+memory-mcp ob-index                       # incremental sync; --full rebuilds
+memory-mcp ob-search -n 5 "Bases"         # note paths + one-line snippet
+
 # Manage
 memory-mcp update 12 "corrected content"
 memory-mcp delete 12
@@ -554,7 +571,8 @@ Recall: memory-mcp search "keyword"   |   memory-mcp list --since 7d
 | `MEMORY_MCP_OLLAMA_URL` | `http://localhost:11434` | Ollama base URL. |
 | `MEMORY_MCP_EMBED_MODEL` | `bge-m3` | Embedding model. |
 | `MEMORY_MCP_PROJECTS` | `~/.config/memory-mcp/projects.json` | Path-prefix → project mapping for hooks. |
-| `MEMORY_MCP_OB` | `$HOME/ob` | Obsidian vault for `recall --hook` note hints (skipped if missing). |
+| `MEMORY_MCP_OB` | `$HOME/ob` | Obsidian vault for `recall --hook` note hints, `ob-index`, and `ob-search` (skipped if missing). |
+| `MEMORY_MCP_OB_EXCLUDE` | — | Comma-separated vault-relative folder prefixes (case-insensitive) left out of note body indexing and body search results. |
 
 </details>
 

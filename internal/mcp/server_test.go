@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/ggwhite/memory-mcp/internal/db"
+	"github.com/ggwhite/memory-mcp/internal/obindex"
+	"github.com/ggwhite/memory-mcp/internal/obnote"
 
 	gomcp "github.com/mark3labs/mcp-go/mcp"
 )
@@ -44,6 +46,8 @@ func callTool(t *testing.T, s *Server, name string, args map[string]any) *gomcp.
 		handler = s.handleTimeline
 	case "memory_context":
 		handler = s.handleContext
+	case "ob_search":
+		handler = s.handleObSearch
 	default:
 		t.Fatalf("unknown tool: %s", name)
 	}
@@ -320,5 +324,33 @@ func TestMCPSearchSinceUntil(t *testing.T) {
 	}
 	if bad := callTool(t, s, "memory_search", map[string]any{"query": "gamma", "since": "nope"}); !bad.IsError {
 		t.Error("bad since should be a tool error")
+	}
+}
+
+func TestMCPObSearch(t *testing.T) {
+	vault := t.TempDir()
+	t.Setenv(obnote.RootEnv, vault)
+	d := testDB(t)
+	if err := d.ApplyObNotes(context.Background(), []db.ObNote{
+		{Path: "研究/bases.md", Title: "bases", Body: "Obsidian Bases 可以把筆記變成表格檢視"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(d)
+	res := callTool(t, s, "ob_search", map[string]any{"query": "bases"})
+	text := res.Content[0].(gomcp.TextContent).Text
+	if res.IsError || !strings.Contains(text, vault+"/研究/bases.md\n") || !strings.Contains(text, "Obsidian Bases") {
+		t.Errorf("unexpected result %q", text)
+	}
+	if res := callTool(t, s, "ob_search", map[string]any{"query": "不存在的詞"}); res.Content[0].(gomcp.TextContent).Text != "No results." {
+		t.Errorf("want No results., got %+v", res.Content)
+	}
+	// MEMORY_MCP_OB_EXCLUDE 在查詢時也生效（不分大小寫）
+	t.Setenv(obindex.ExcludeEnv, "研究")
+	if res := callTool(t, s, "ob_search", map[string]any{"query": "bases"}); res.Content[0].(gomcp.TextContent).Text != "No results." {
+		t.Errorf("excluded folder returned: %+v", res.Content)
+	}
+	if res := callTool(t, s, "ob_search", map[string]any{}); !res.IsError {
+		t.Error("empty query should be an error")
 	}
 }

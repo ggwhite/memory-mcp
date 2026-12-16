@@ -421,6 +421,13 @@ func runContextHook() {
 	if os.Getenv(hook.SummarizingEnv) == "1" {
 		return
 	}
+	// 筆記內文索引與 context 平行，輸出後最多再等到 obSyncHookBudget。
+	synced := make(chan struct{})
+	go func() {
+		defer close(synced)
+		syncObIndexHook(obSyncHookBudget)
+	}()
+	defer func() { <-synced }()
 	in := hook.ReadStdin()
 	d, err := openStore()
 	if err != nil {

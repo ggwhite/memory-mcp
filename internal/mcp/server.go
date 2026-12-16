@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/ggwhite/memory-mcp/internal/db"
+	"github.com/ggwhite/memory-mcp/internal/obindex"
+	"github.com/ggwhite/memory-mcp/internal/obnote"
 
 	gomcp "github.com/mark3labs/mcp-go/mcp"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -258,6 +260,42 @@ func (s *Server) handleContext(_ context.Context, req gomcp.CallToolRequest) (*g
 	return gomcp.NewToolResultText(summary), nil
 }
 
+// obSearcher 只有本機 DB 支援的筆記內文搜尋（--remote 轉發時不支援）。
+type obSearcher interface {
+	ObSearch(ctx context.Context, query string, limit int, excludePrefixes []string) ([]db.ObHit, error)
+}
+
+// handleObSearch 搜尋 Obsidian 筆記內文，回傳路徑與命中處片段。
+func (s *Server) handleObSearch(ctx context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
+	query := strings.TrimSpace(req.GetString("query", ""))
+	if query == "" {
+		return errResult(fmt.Errorf("query is required")), nil
+	}
+	searcher, ok := s.db.(obSearcher)
+	if !ok {
+		return errResult(fmt.Errorf("ob_search requires a local database")), nil
+	}
+	_, display, ok := obnote.Root()
+	if !ok {
+		return errResult(fmt.Errorf("obsidian vault not found (set MEMORY_MCP_OB)")), nil
+	}
+	limit := req.GetInt("limit", 5)
+	if limit <= 0 {
+		limit = 5
+	}
+	hits, err := searcher.ObSearch(ctx, query, limit, obindex.ExcludeFromEnv())
+	if err != nil {
+		return errResult(err), nil
+	}
+	if len(hits) == 0 {
+		return gomcp.NewToolResultText("No results."), nil
+	}
+	for i := range hits {
+		hits[i].Path = display + "/" + hits[i].Path
+	}
+	return gomcp.NewToolResultText(strings.TrimSuffix(db.FormatObHits(hits), "\n")), nil
+}
+
 // MCPServer 建立並回傳已註冊 tools 的 MCP server 實例。
 func (s *Server) MCPServer() *mcpserver.MCPServer {
 	srv := mcpserver.NewMCPServer(
@@ -315,6 +353,12 @@ func (s *Server) MCPServer() *mcpserver.MCPServer {
 		gomcp.WithNumber("limit", gomcp.Description("Max memories when not in project mode (default 20)")),
 		gomcp.WithBoolean("full", gomcp.Description("true = full content grouped by type (legacy format)")),
 	), s.handleContext)
+
+	srv.AddTool(gomcp.NewTool("ob_search",
+		gomcp.WithDescription("Search the bodies of the user's Obsidian vault notes (indexed by `memory-mcp ob-index`, refreshed at SessionStart). Returns one note path per hit plus an ~80-char snippet around the first match; Read the file for full content. Use when the user refers to something they wrote down in their notes."),
+		gomcp.WithString("query", gomcp.Required(), gomcp.Description("Space-separated words; all must appear (case-insensitive). Supports CJK")),
+		gomcp.WithNumber("limit", gomcp.Description("Max results (default 5)")),
+	), s.handleObSearch)
 
 	return srv
 }

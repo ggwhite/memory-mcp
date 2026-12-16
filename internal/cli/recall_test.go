@@ -15,6 +15,7 @@ import (
 
 	"github.com/ggwhite/memory-mcp/internal/db"
 	"github.com/ggwhite/memory-mcp/internal/hook"
+	"github.com/ggwhite/memory-mcp/internal/obindex"
 	"github.com/ggwhite/memory-mcp/internal/obnote"
 )
 
@@ -184,13 +185,109 @@ func TestRecallHookNotes(t *testing.T) {
 	}
 }
 
+// setupBodyVault 建立有內文的 vault（另加 200 份無關筆記，讓 bm25 的 IDF 接近真實 vault）
+// 並同步進 env 的 DB，回傳 vault 路徑。
+func setupBodyVault(t *testing.T, env recallEnv, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for i := 0; i < 200; i++ {
+		files[fmt.Sprintf("noise/n%03d.md", i)] = fmt.Sprintf("無關的填充內容第 %d 篇", i)
+	}
+	for f, body := range files {
+		os.MkdirAll(filepath.Join(root, filepath.Dir(f)), 0o755)
+		os.WriteFile(filepath.Join(root, f), []byte(body), 0o644)
+	}
+	t.Setenv(obnote.RootEnv, root)
+	d, err := env.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := obindex.Sync(context.Background(), d, root, obindex.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+const camperPrompt = "露營車的太陽能板跟鋰電池容量怎麼配"
+
+func TestRecallHookNoteBody(t *testing.T) {
+	env := setupRecall(t)
+	vault := setupBodyVault(t, env, map[string]string{
+		"研究/營地.md": "這週整理了露營車改車的電力配置，太陽能板與鋰電池容量要一起算。",
+		"雜記/一行.md": "隨手記：太陽能。", // 只命中單一片段，不該出現
+		"料理/咖哩.md": "咖哩的香料比例",
+	})
+	out, errs := runRecall(env, hookJSON("b1", env.free, camperPrompt), time.Second)
+	if want := "- 筆記 " + vault + "/研究/營地.md（內文）\n"; !strings.Contains(out, want) || strings.Contains(out, "一行.md") {
+		t.Fatalf("got %q (stderr %q), want line %q", out, errs, want)
+	}
+	if out2, _ := runRecall(env, hookJSON("b1", env.free, camperPrompt), time.Second); strings.Contains(out2, "營地.md") {
+		t.Errorf("same session should not re-inject body note, got %q", out2)
+	}
+	if out3, _ := runRecall(env, hookJSON("b2", env.work, camperPrompt), time.Second); strings.Contains(out3, "筆記") {
+		t.Errorf("registered project must not match notes, got %q", out3)
+	}
+}
+
+// 內文命中略過泛用檔名（同檔名比對）與 MEMORY_MCP_OB_EXCLUDE 的資料夾：同 session 前幾名去重後也不能浮上來。
+func TestRecallHookNoteBodySkipsGenericAndExcluded(t *testing.T) {
+	env := setupRecall(t)
+	body := "這週整理了露營車改車的電力配置，太陽能板與鋰電池容量要一起算。"
+	setupBodyVault(t, env, map[string]string{
+		"研究/營地.md":      body,
+		"CLAUDE.md":     body,
+		"AGENTS.md":     body,
+		"README.md":     body,
+		"Private/營地.md": body,
+	})
+	t.Setenv(obindex.ExcludeEnv, "private")
+	for i := 0; i < 2; i++ {
+		out, _ := runRecall(env, hookJSON("g1", env.free, camperPrompt), time.Second)
+		for _, bad := range []string{"CLAUDE.md", "AGENTS.md", "README.md", "Private/"} {
+			if strings.Contains(out, bad) {
+				t.Errorf("run %d injected %s: %q", i+1, bad, out)
+			}
+		}
+		if i == 0 && !strings.Contains(out, "研究/營地.md（內文）") {
+			t.Errorf("first run should inject 研究/營地.md, got %q", out)
+		}
+	}
+}
+
+func TestRecallHookNoteNameBeforeBody(t *testing.T) {
+	env := setupRecall(t)
+	body := "這週整理了露營車改車的電力配置，太陽能板與鋰電池容量要一起算。"
+	vault := setupBodyVault(t, env, map[string]string{
+		"追劇/雲夢記.md": "x",
+		"研究/營地一.md": body,
+		"研究/營地二.md": body,
+		"研究/營地三.md": body,
+	})
+	out, errs := runRecall(env, hookJSON("o1", env.free, "雲夢記 "+camperPrompt), time.Second)
+	var notes []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "- 筆記 ") {
+			notes = append(notes, line)
+		}
+	}
+	if len(notes) != 3 || notes[0] != "- 筆記 "+vault+"/追劇/雲夢記.md" {
+		t.Fatalf("want name hit first and 3 notes, got %q (stderr %q)", notes, errs)
+	}
+	for _, n := range notes[1:] {
+		if !strings.HasSuffix(n, "（內文）") {
+			t.Errorf("body hit should carry marker: %q", n)
+		}
+	}
+}
+
 func TestRecallNotesDeadline(t *testing.T) {
 	setupRecall(t)
 	setupVault(t)
 	// 剩餘時間不到 recallNoteMargin：放棄走訪，只回錯誤（記憶結果不受影響）
 	ctx, cancel := context.WithTimeout(context.Background(), recallNoteMargin/2)
 	defer cancel()
-	if notes, err := recallNotes(ctx, "雲夢記看到第幾季了", nil, "d"); err == nil || notes != nil {
+	if notes, err := recallNotes(ctx, nil, "雲夢記看到第幾季了", nil, "d"); err == nil || notes != nil {
 		t.Errorf("notes=%v err=%v, want deadline error", notes, err)
 	}
 }

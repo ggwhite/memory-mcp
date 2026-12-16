@@ -149,6 +149,34 @@ CREATE TABLE IF NOT EXISTS mental_models (
 );
 
 CREATE INDEX IF NOT EXISTS mental_models_project ON mental_models(project);
+
+CREATE TABLE IF NOT EXISTS ob_notes (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    path  TEXT NOT NULL UNIQUE,
+    mtime INTEGER NOT NULL DEFAULT 0,
+    size  INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    body  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS ob_notes_fts USING fts5(
+    title, body,
+    content=ob_notes, content_rowid=id,
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS ob_notes_ai AFTER INSERT ON ob_notes BEGIN
+    INSERT INTO ob_notes_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS ob_notes_ad AFTER DELETE ON ob_notes BEGIN
+    INSERT INTO ob_notes_fts(ob_notes_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS ob_notes_au AFTER UPDATE ON ob_notes BEGIN
+    INSERT INTO ob_notes_fts(ob_notes_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+    INSERT INTO ob_notes_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
 `
 
 // sourceUser 未指定來源時的預設值（使用者／agent 手動寫入）。

@@ -31,9 +31,20 @@ const (
 // skipDirs 走訪時整個略過的目錄名（另外 . 開頭的目錄一律略過）。
 var skipDirs = map[string]bool{"assets": true, "raw": true}
 
+// SkipDir 走訪 vault 時是否整個略過此目錄（. 開頭、assets、raw）；obindex 共用同一套規則。
+func SkipDir(name string) bool {
+	return strings.HasPrefix(name, ".") || skipDirs[name]
+}
+
 // genericStems 泛用檔名，不拿來比對。
 var genericStems = map[string]bool{
 	"index": true, "log": true, "readme": true, "agents": true, "claude": true, "summary": true, "todo": true,
+}
+
+// GenericNote rel 的檔名是否為泛用檔名（index、readme、claude 等）；檔名比對與內文 recall 都略過這些筆記。
+func GenericNote(rel string) bool {
+	name := filepath.Base(rel)
+	return genericStems[strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))]
 }
 
 // Entry 一份筆記：相對 vault 的路徑、檔名（不含 .md）、上層目錄名。
@@ -138,7 +149,7 @@ func Walk(ctx context.Context, root string) ([]Entry, error) {
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if path != root && (strings.HasPrefix(name, ".") || skipDirs[name]) {
+			if path != root && SkipDir(name) {
 				return fs.SkipDir
 			}
 			return nil
