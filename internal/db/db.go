@@ -94,8 +94,10 @@ func Open(path string) (*DB, error) {
 	}
 	// WAL 允許併發讀 + 單一寫（寫不擋讀），busy_timeout 讓多個 session 的
 	// serve process 遇到寫鎖時等待而非立即回報 readonly/busy。
+	// _txlock=immediate 讓交易一開始就取得寫鎖（這裡的交易都會寫入）：先讀後寫的交易在升級成寫鎖時
+	// 若撞到別人的寫入，會不等 busy_timeout 立刻回 SQLITE_BUSY。
 	// mmap 讓 hook 這種只活幾十毫秒的 process 直接讀系統的檔案快取，不必逐頁 pread。
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)&_txlock=immediate", path)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
