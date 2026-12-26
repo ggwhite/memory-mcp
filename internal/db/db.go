@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS memories (
     source   TEXT NOT NULL DEFAULT 'user'
 );
 
+-- list 與 context 都依 created 取最新幾筆；沒有索引時每次都要讀完整張表的全文。
+CREATE INDEX IF NOT EXISTS memories_created ON memories(created);
+CREATE INDEX IF NOT EXISTS memories_project_type_created ON memories(project, type, created);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     content, tags, project,
     content=memories, content_rowid=id,
@@ -199,7 +203,8 @@ func Open(path string) (*DB, error) {
 	}
 	// WAL 允許併發讀 + 單一寫（寫不擋讀），busy_timeout 讓多個 session 的
 	// serve process 遇到寫鎖時等待而非立即回報 readonly/busy。
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
+	// mmap 讓 hook 這種只活幾十毫秒的 process 直接讀系統的檔案快取，不必逐頁 pread。
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)", path)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
