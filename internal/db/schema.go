@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -98,10 +99,28 @@ END;
 `)
 }
 
+// schemaObjects schema 建立的所有 table、index、trigger 名稱。
+var schemaObjects = regexp.MustCompile(`IF NOT EXISTS (\w+)`)
+
+// current 以唯讀查詢檢查 schema 是否已完整，完整就不必取得寫鎖：hook 只有 300 ms，不能等其他 session 寫完。
+func current(ctx context.Context, sqlDB *sql.DB) bool {
+	args := []any{}
+	for _, m := range schemaObjects.FindAllStringSubmatch(schema, -1) {
+		args = append(args, m[1])
+	}
+	var n int
+	err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) + (SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = 'source')
+		FROM sqlite_master WHERE name IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...).Scan(&n)
+	return err == nil && n == len(args)+1
+}
+
 // migrate 建 schema 並補舊 DB 缺的欄位。整段包在 BEGIN IMMEDIATE：多個 process 同時開啟時，
 // 先取得寫鎖者執行，其他的依 busy_timeout 排隊；沒有它，讀鎖升級寫鎖的衝突會立刻回 SQLITE_BUSY。
 func migrate(sqlDB *sql.DB) error {
 	ctx := context.Background()
+	if current(ctx, sqlDB) {
+		return nil
+	}
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return err
