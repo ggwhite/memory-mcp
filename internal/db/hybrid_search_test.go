@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -106,5 +107,47 @@ func TestHybridSearchHandlesSpecialCharacters(t *testing.T) {
 	}
 	if len(results) != 1 {
 		t.Fatalf("len = %d, want 1", len(results))
+	}
+}
+
+// lateEmbedder 等到 embedding 的期限過了才回傳向量。
+type lateEmbedder struct{ keyedEmbedder }
+
+func (l *lateEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	<-ctx.Done()
+	return l.keyedEmbedder.Embed(ctx, text)
+}
+
+// 期限只限制 embedding；向量已經拿到就必須排名，不可因為期限快到而丟掉語意結果。
+func TestSearchRanksAfterSlowEmbedding(t *testing.T) {
+	d := testDB(t)
+	keyed := keyedEmbedder{vectors: map[string][]float32{"flaky CI": {1, 0}, "retry logic": {1, 0}}}
+	d.SetEmbedder(&keyed)
+	d.Store(&Memory{Type: "til", Content: "retry logic"})
+	d.SetEmbedder(&lateEmbedder{keyed})
+
+	results, err := d.Search(SearchOptions{Query: "flaky CI"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("len = %d, want 1 semantic match", len(results))
+	}
+}
+
+func TestSearchHugeLimitKeepsAllMatches(t *testing.T) {
+	d := testDB(t)
+	const n = ftsCandidatePoolMin + 5
+	for i := range n {
+		d.Store(&Memory{Type: "til", Content: fmt.Sprintf("database note %d", i)})
+	}
+	d.SetEmbedder(&fakeEmbedder{err: errFakeEmbed})
+
+	results, err := d.Search(SearchOptions{Query: "database", Limit: math.MaxInt/4 + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != n {
+		t.Fatalf("len = %d, want %d", len(results), n)
 	}
 }

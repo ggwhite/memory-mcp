@@ -92,7 +92,8 @@ func (d *DB) Search(opts SearchOptions) ([]SearchResult, error) {
 
 	pool := limit
 	if d.embedder != nil {
-		pool = max(limit*ftsCandidatePoolMultiplier, ftsCandidatePoolMin)
+		// limit 本身也要比，避免極大的 limit 相乘溢位後反而變小。
+		pool = max(limit, limit*ftsCandidatePoolMultiplier, ftsCandidatePoolMin)
 	}
 	hits, err := d.ftsSearch(match, f, pool)
 	if err != nil {
@@ -102,17 +103,22 @@ func (d *DB) Search(opts SearchOptions) ([]SearchResult, error) {
 	if d.embedder == nil {
 		return plain, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), embedTimeout)
-	defer cancel()
-	queryVec, err := d.embedder.Embed(ctx, opts.Query)
+	queryVec, err := d.embedQuery(opts.Query)
 	if err != nil {
 		return plain, nil
 	}
-	vectorIDs, err := d.vectorRank(ctx, queryVec, f)
+	vectorIDs, err := d.vectorRank(queryVec, f)
 	if err != nil || len(vectorIDs) == 0 {
 		return plain, nil
 	}
 	return d.fuse(hits, vectorIDs, limit)
+}
+
+// embedQuery 的期限只管 embedding 請求，不含之後的向量排名。
+func (d *DB) embedQuery(query string) ([]float32, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), embedTimeout)
+	defer cancel()
+	return d.embedder.Embed(ctx, query)
 }
 
 // ftsSearch 使用 FTS5 全文搜索記憶，依相關度排序。

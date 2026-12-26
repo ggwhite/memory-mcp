@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -166,5 +167,28 @@ func TestRoot(t *testing.T) {
 	t.Setenv(RootEnv, filepath.Join(t.TempDir(), "missing"))
 	if _, _, ok := Root(); ok {
 		t.Error("missing vault should be skipped")
+	}
+}
+
+func TestWalkRelativeRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"alpha.md", "sub/beta.md"} {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(root)
+	want := []Entry{{Rel: "alpha.md", Stem: "alpha"}, {Rel: "sub/beta.md", Stem: "beta", Dir: "sub"}}
+	for _, spelling := range []string{".", "./", root + "//"} {
+		got, err := Walk(context.Background(), spelling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("Walk(%q) = %+v, want %+v", spelling, got, want)
+		}
 	}
 }

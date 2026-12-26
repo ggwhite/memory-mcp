@@ -212,13 +212,16 @@ func (c *vectorCache) drop() {
 
 // vectorRank 計算 queryVec 與所有符合 f 的記憶向量的 cosine similarity，回傳依相似度由高到低
 // 排序的記憶 ID。以目前的記憶量全部比對即可，不做提前截斷。
-func (d *DB) vectorRank(ctx context.Context, queryVec []float32, f filter) ([]int64, error) {
+func (d *DB) vectorRank(queryVec []float32, f filter) ([]int64, error) {
+	ctx := context.Background()
 	all, err := d.vectors.load(ctx, d)
 	if err != nil {
 		return nil, fmt.Errorf("vector rank: %w", err)
 	}
 	if len(f.conds) > 0 {
-		ids, err := collect(ctx, d, func(rows *sql.Rows, id *int64) error { return rows.Scan(id) }, `SELECT m.id FROM memories m`+f.where(), f.args...)
+		ids, err := collect(ctx, d, func(rows *sql.Rows, id *int64) error {
+			return rows.Scan(id)
+		}, `SELECT m.id FROM memories m`+f.where(), f.args...)
 		if err != nil {
 			return nil, fmt.Errorf("vector rank: %w", err)
 		}

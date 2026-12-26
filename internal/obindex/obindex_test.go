@@ -242,3 +242,22 @@ func TestSyncCancelFlushesPendingBatch(t *testing.T) {
 		t.Errorf("pending batch dropped: indexed %v stats %+v", got, st)
 	}
 }
+
+// vault 可以寫成相對或沒整理過的路徑；索引到的相對路徑必須一樣，也不可把筆記當成已刪除。
+func TestSyncRootSpellings(t *testing.T) {
+	root := t.TempDir()
+	d := openDB(t)
+	write(t, root, "a.md", "root note")
+	write(t, root, "sub/b.md", "nested note")
+	t.Chdir(root)
+	want := []string{"a.md", "sub/b.md"}
+	for _, spelling := range []string{root, ".", "./", root + "/", root + "//", root + "/sub/..", "sub/.."} {
+		st, err := Sync(context.Background(), d, spelling, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := indexed(t, d); st.Deleted != 0 || !reflect.DeepEqual(got, want) {
+			t.Errorf("root %q: deleted = %d, indexed = %v, want 0, %v", spelling, st.Deleted, got, want)
+		}
+	}
+}

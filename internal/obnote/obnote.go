@@ -143,7 +143,8 @@ func Walk(ctx context.Context, root string) ([]Entry, error) {
 // EachNote 對 vault 內每個 .md 呼叫 visit，rel 為相對 root 的路徑（/ 分隔）；略過 . 開頭目錄、assets、raw
 // 與落在 exclude 前綴內的路徑。complete 為 false 表示途中有目錄讀不到或 visit 回 false（檔案讀不到），
 // 呼叫端不可據此判斷檔案已刪除。ctx 逾時或 root 讀不到時回錯誤。
-func EachNote(ctx context.Context, root string, exclude []string, visit func(rel string, d fs.DirEntry) bool) (complete bool, err error) {
+func EachNote(ctx context.Context, root string, exclude []string,
+	visit func(rel string, d fs.DirEntry) bool) (complete bool, err error) {
 	complete = true
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -152,8 +153,13 @@ func EachNote(ctx context.Context, root string, exclude []string, visit func(rel
 		if path == root {
 			return err
 		}
+		// root 可能是 "."、含 ".." 或多餘的 "/"，不可直接用長度切 path。
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		rel = filepath.ToSlash(rel)
 		name := d.Name()
-		rel := filepath.ToSlash(strings.TrimPrefix(path[len(root):], string(filepath.Separator)))
 		switch {
 		case err != nil:
 			complete = false
