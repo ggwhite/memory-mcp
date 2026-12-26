@@ -317,6 +317,7 @@ func (d *DB) recallCandidates(ctx context.Context, opts RecallOptions) ([]Recall
 	}
 	defer rows.Close()
 
+	best := newRankCutoff(segs, recallMinScore, recallMinRatio)
 	var out []RecallResult
 	for rows.Next() {
 		var r RecallResult
@@ -327,12 +328,36 @@ func (d *DB) recallCandidates(ctx context.Context, opts RecallOptions) ([]Recall
 		}
 		r.Created, _ = time.Parse(timeLayout, created)
 		r.Updated, _ = time.Parse(timeLayout, updated)
+		if best.done(-rank) {
+			break
+		}
 		var bonus float64
 		r.Units, bonus = scoreUnits(segs, strings.ToLower(r.Content+"\n"+r.Tags+"\n"+r.Project))
 		r.Score = -rank + bonus
+		best.top = max(best.top, r.Score)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// rankCutoff 判斷依 bm25 由高到低讀候選時何時可以停：2 字詞加分有上限，bm25 加上這個上限仍過不了
+// 門檻時，後面的候選也都過不了，不必再讀全文。
+type rankCutoff struct {
+	minScore, minRatio, maxBonus, top float64
+}
+
+func newRankCutoff(segs []recallSegment, minScore, minRatio float64) rankCutoff {
+	c := rankCutoff{minScore: minScore, minRatio: minRatio}
+	for _, s := range segs {
+		if s.cjk {
+			c.maxBonus += recallBigramWeight * float64(len(s.windows(2)))
+		}
+	}
+	return c
+}
+
+func (c rankCutoff) done(bm25 float64) bool {
+	return bm25+c.maxBonus < max(c.minScore, c.top*c.minRatio)
 }
 
 // PromptTerms 訊息切出的查詢詞，供比對短字串（例如筆記檔名）用。

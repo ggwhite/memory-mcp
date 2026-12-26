@@ -143,6 +143,7 @@ func (d *DB) ObRecall(ctx context.Context, opts ObRecallOptions) ([]ObHit, error
 	defer rows.Close()
 
 	segs := recallSegments(opts.Prompt)
+	best := newRankCutoff(segs, obRecallMinScore, obRecallMinRatio)
 	var cands []ObHit
 	for rows.Next() {
 		var h ObHit
@@ -154,9 +155,13 @@ func (d *DB) ObRecall(ctx context.Context, opts ObRecallOptions) ([]ObHit, error
 		if UnderPrefix(h.Path, opts.ExcludePrefixes) || (opts.SkipPath != nil && opts.SkipPath(h.Path)) {
 			continue
 		}
+		if best.done(-rank) {
+			break
+		}
 		var bonus float64
 		h.Units, bonus = scoreUnits(segs, strings.ToLower(title+"\n"+body))
 		h.Score = -rank + bonus
+		best.top = max(best.top, h.Score)
 		cands = append(cands, h)
 	}
 	if err := rows.Err(); err != nil {
