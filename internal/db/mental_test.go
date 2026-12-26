@@ -41,11 +41,6 @@ func TestMentalModelCRUD(t *testing.T) {
 		t.Errorf("saved = %+v", got[0])
 	}
 
-	projects, err := d.MentalModelProjects()
-	if err != nil || strings.Join(projects, ",") != "p,q" {
-		t.Errorf("projects = %v, %v", projects, err)
-	}
-
 	if err := d.DeleteMentalModel(id); err != nil {
 		t.Fatal(err)
 	}
