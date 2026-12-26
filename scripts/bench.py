@@ -180,6 +180,7 @@ def main():
             "CLI ob-search": lambda n, i: cli(n, "ob-search", q(i)),
             "process start (--version)": lambda n, i: cli(n, "--version")[:0],
             "floor: /usr/bin/true": lambda n, i: subprocess.run(["/usr/bin/true"]).returncode,
+            "consolidate plan (summaries)": lambda n, i: cli(n, "consolidate", "--all", "--type", "summary"),
             "MCP memory_search": lambda n, i: servers[n].tool("memory_search", query=q(i)),
             "MCP memory_context": lambda n, i: servers[n].tool("memory_context", project=a.project),
             "MCP ob_search": lambda n, i: servers[n].tool("ob_search", query=q(i)),
@@ -188,7 +189,8 @@ def main():
         times, bad = {}, []
         for case, fn in cases.items():
             t = times[case] = {n: [] for n in bins}
-            for i in range(-1, a.rounds):  # round -1 warms up and is not counted
+            rounds = min(a.rounds, 3) if case.startswith("consolidate") else a.rounds  # takes seconds, not milliseconds
+            for i in range(-1, rounds):  # round -1 warms up and is not counted
                 order = list(bins) if i % 2 else list(bins)[::-1]
                 out = {}
                 for n in order:
