@@ -392,16 +392,17 @@ func (pt PromptTerms) Empty() bool {
 // Coverage 回傳 target（不分大小寫）被查詢詞覆蓋的字元數：strong 只算 3 字以上的詞，
 // all 另含 2 字 CJK 詞；n 為 target 的字元數。
 func (pt PromptTerms) Coverage(target string) (strong, all, n int) {
-	t := []rune(strings.ToLower(target))
-	covered := make([]int8, len(t)) // 0 未覆蓋、1 只被 2 字詞覆蓋、2 被 3 字以上詞覆蓋
+	t := strings.ToLower(target)
+	covered := make([]int8, len(t)) // 以 byte 為位置：0 未覆蓋、1 只被 2 字詞覆蓋、2 被 3 字以上詞覆蓋
 	mark := func(terms []string, level int8) {
 		for _, term := range terms {
-			tr := []rune(term)
-			for i := 0; i+len(tr) <= len(t); i++ {
-				if string(t[i:i+len(tr)]) != term {
-					continue
+			for from := 0; ; from++ {
+				i := strings.Index(t[from:], term)
+				if i < 0 {
+					break
 				}
-				for k := i; k < i+len(tr); k++ {
+				from += i
+				for k := from; k < from+len(term); k++ {
 					covered[k] = max(covered[k], level)
 				}
 			}
@@ -409,13 +410,14 @@ func (pt PromptTerms) Coverage(target string) (strong, all, n int) {
 	}
 	mark(pt.strong, 2)
 	mark(pt.weak, 1)
-	for _, c := range covered {
-		if c == 2 {
+	for i := range t { // 只看每個字元的第一個 byte
+		if covered[i] == 2 {
 			strong++
 		}
-		if c > 0 {
+		if covered[i] > 0 {
 			all++
 		}
+		n++
 	}
-	return strong, all, len(t)
+	return strong, all, n
 }
