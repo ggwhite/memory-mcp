@@ -3,6 +3,7 @@
 package compact
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,11 +40,7 @@ type Group struct {
 
 // IDs 依 created 由舊到新列出群組內的記憶 id。
 func (g Group) IDs() []int64 {
-	ids := make([]int64, len(g.Memories))
-	for i, m := range g.Memories {
-		ids[i] = m.ID
-	}
-	return ids
+	return db.MemoryIDs(g.Memories)
 }
 
 // Chars 群組內所有記憶內容的字元（rune）數合計。
@@ -62,29 +59,20 @@ func Plan(d *db.DB, olderThan, project string) ([]Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	byKey := make(map[[2]string]*Group)
+	month := func(m db.Memory) string { return m.Created.UTC().Format("2006-01") }
+	// 穩定排序，群組內維持由舊到新。
+	slices.SortStableFunc(memories, func(a, b db.Memory) int {
+		return cmp.Or(cmp.Compare(a.Project, b.Project), cmp.Compare(month(a), month(b)))
+	})
+	var out []Group
 	for _, m := range memories {
-		key := [2]string{m.Project, m.Created.UTC().Format("2006-01")}
-		g, ok := byKey[key]
-		if !ok {
-			g = &Group{Project: key[0], Month: key[1]}
-			byKey[key] = g
+		if n := len(out); n == 0 || out[n-1].Project != m.Project || out[n-1].Month != month(m) {
+			out = append(out, Group{Project: m.Project, Month: month(m)})
 		}
+		g := &out[len(out)-1]
 		g.Memories = append(g.Memories, m)
 	}
-	var out []Group
-	for _, g := range byKey {
-		if len(g.Memories) >= 2 {
-			out = append(out, *g)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Project != out[j].Project {
-			return out[i].Project < out[j].Project
-		}
-		return out[i].Month < out[j].Month
-	})
-	return out, nil
+	return slices.DeleteFunc(out, func(g Group) bool { return len(g.Memories) < 2 }), nil
 }
 
 // WriteBackup 把所有群組內、即將被刪除的記憶以 export 相同格式寫到
@@ -149,22 +137,17 @@ type Outcome struct {
 // Apply 逐群組先取得 LLM 合併結果，成功才在單一 transaction 寫入新記憶並刪除原始記憶；
 // LLM 失敗或回傳空白就跳過該群組（記 log），不刪任何東西。呼叫前應先 WriteBackup。
 func Apply(ctx context.Context, d *db.DB, groups []Group, deps Deps) []Outcome {
-	logf := deps.Logf
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
 	maxRunes := deps.MaxInputRunes
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxInputRunes
 	}
-	out := make([]Outcome, 0, len(groups))
-	for _, g := range groups {
-		o := Outcome{Group: g}
-		o.NewID, o.Err = applyGroup(ctx, d, g, deps.LLM, maxRunes)
-		if o.Err != nil {
-			logf("compact %s %s: skipped: %v", g.Project, g.Month, o.Err)
+	out := make([]Outcome, len(groups))
+	for i, g := range groups {
+		id, err := applyGroup(ctx, d, g, deps.LLM, maxRunes)
+		if err != nil && deps.Logf != nil {
+			deps.Logf("compact %s %s: skipped: %v", g.Project, g.Month, err)
 		}
-		out = append(out, o)
+		out[i] = Outcome{Group: g, NewID: id, Err: err}
 	}
 	return out
 }
@@ -226,30 +209,22 @@ func runOnce(ctx context.Context, run llm.Client, prompt string) (string, error)
 // splitChunks 依序把輸入切成每段合計不超過 maxRunes 的分段；單筆就超過上限時自成一段。
 func splitChunks(inputs []string, maxRunes int) [][]string {
 	var chunks [][]string
-	var cur []string
-	var n int
+	n := 0 // 最後一段目前的長度
 	for _, in := range inputs {
 		r := utf8.RuneCountInString(in)
-		if len(cur) > 0 && n+r > maxRunes {
-			chunks = append(chunks, cur)
-			cur, n = nil, 0
+		if len(chunks) == 0 || n+r > maxRunes {
+			chunks, n = append(chunks, nil), 0
 		}
-		cur = append(cur, in)
+		last := len(chunks) - 1
+		chunks[last] = append(chunks[last], in)
 		n += r
-	}
-	if len(cur) > 0 {
-		chunks = append(chunks, cur)
 	}
 	return chunks
 }
 
 // header 合併後記憶的第一行，例如「2025-03 kairos 月度彙整（合併 3 筆：#1 #2 #3）」。
 func header(g Group) string {
-	refs := make([]string, len(g.Memories))
-	for i, m := range g.Memories {
-		refs[i] = fmt.Sprintf("#%d", m.ID)
-	}
-	return fmt.Sprintf("%s %s 月度彙整（合併 %d 筆：%s）", g.Month, g.Project, len(g.Memories), strings.Join(refs, " "))
+	return fmt.Sprintf("%s %s 月度彙整（合併 %d 筆：%s）", g.Month, g.Project, len(g.Memories), db.IDRefs(g.IDs()))
 }
 
 // BuildPrompt 組出把多筆 summary（已依時間由舊到新、各自帶 id 與日期）合併成一筆月度彙整的 prompt。

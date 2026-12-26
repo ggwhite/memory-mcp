@@ -64,7 +64,7 @@ func TestMaxMemoryIDAndRecentMemories(t *testing.T) {
 	if n, _ := d.MaxMemoryID("p"); n != 3 {
 		t.Errorf("max = %d, want 3", n)
 	}
-	ms, err := d.RecentMemories("p", "summary", 5)
+	ms, err := d.RecentMemories("p", 5, "summary")
 	if err != nil {
 		t.Fatal(err)
 	}

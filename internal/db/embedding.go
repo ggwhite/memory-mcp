@@ -107,42 +107,48 @@ func decodeVector(b []byte) []float32 {
 	return v
 }
 
-// embedding 一筆記憶的向量與其長度（預先算好，比對時不必重算）。
-type embedding struct {
-	id   int64
+// Embedding 向量與預先算好的長度，兩兩比對時不必重算。
+type Embedding struct {
 	vec  []float32
 	norm float64
 }
 
-func newEmbedding(id int64, vec []float32) embedding {
-	return embedding{id: id, vec: vec, norm: math.Sqrt(dot(vec, vec))}
+// NewEmbedding 包裝一個向量。
+func NewEmbedding(vec []float32) Embedding {
+	return Embedding{vec, math.Sqrt(dot(vec, vec))}
 }
 
-func dot(a, b []float32) (sum float64) {
+// dot 每次算四個元素、各自累加，讓 CPU 可以平行處理。
+func dot(a, b []float32) float64 {
+	var s0, s1, s2, s3 float64
 	b = b[:len(a)]
-	for i, x := range a {
-		sum += float64(x) * float64(b[i])
+	for len(a) >= 4 && len(b) >= 4 {
+		s0 += float64(a[0]) * float64(b[0])
+		s1 += float64(a[1]) * float64(b[1])
+		s2 += float64(a[2]) * float64(b[2])
+		s3 += float64(a[3]) * float64(b[3])
+		a, b = a[4:], b[4:]
 	}
-	return sum
+	for i, x := range a {
+		s0 += float64(x) * float64(b[i])
+	}
+	return s0 + s1 + s2 + s3
 }
 
-// cosine 計算兩個向量的餘弦相似度；任一向量為零向量時回傳 0。
+// Cosine 計算兩個向量的餘弦相似度；任一向量為零向量時回傳 0。
 // 若兩向量長度不同（例如換嵌入模型後、reindex 尚未完成時新舊維度的向量
 // 同時存在），視為不相似並回傳 0，而非索引越界 panic。
-func (e embedding) cosine(o embedding) float64 {
+func (e Embedding) Cosine(o Embedding) float64 {
 	if len(e.vec) != len(o.vec) || e.norm == 0 || o.norm == 0 {
 		return 0
 	}
 	return dot(e.vec, o.vec) / (e.norm * o.norm)
 }
 
-func cosineSimilarity(a, b []float32) float64 {
-	return newEmbedding(0, a).cosine(newEmbedding(0, b))
-}
-
-// CosineSimilarity 回傳兩個向量的餘弦相似度；維度不同或任一為零向量時回傳 0。
-func CosineSimilarity(a, b []float32) float64 {
-	return cosineSimilarity(a, b)
+// memoryVector 一筆記憶的向量。
+type memoryVector struct {
+	id int64
+	Embedding
 }
 
 // vectorCache 把所有記憶向量留在記憶體，讓常駐 server 的搜尋不必每次重讀整張表。固定用同一條連線讀
@@ -151,19 +157,22 @@ type vectorCache struct {
 	mu      sync.Mutex
 	conn    *sql.Conn
 	version int64
-	all     []embedding
+	all     []memoryVector
 }
 
-func (c *vectorCache) load(ctx context.Context, d *DB) ([]embedding, error) {
+func (c *vectorCache) load(ctx context.Context, d *DB) (all []memoryVector, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil {
-		conn, err := d.db.Conn(ctx)
-		if err != nil {
+		if c.conn, err = d.db.Conn(ctx); err != nil {
 			return nil, err
 		}
-		c.conn = conn
 	}
+	defer func() {
+		if err != nil { // 連線可能已經壞掉，下次重新取得
+			c.drop()
+		}
+	}()
 	var version int64
 	if err := c.conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&version); err != nil {
 		return nil, err
@@ -177,14 +186,14 @@ func (c *vectorCache) load(ctx context.Context, d *DB) ([]embedding, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	all := []embedding{}
+	all = []memoryVector{}
 	for rows.Next() {
 		var id int64
 		var blob sql.RawBytes
 		if err := rows.Scan(&id, &blob); err != nil {
 			return nil, err
 		}
-		all = append(all, newEmbedding(id, decodeVector(blob)))
+		all = append(all, memoryVector{id, NewEmbedding(decodeVector(blob))})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -193,13 +202,12 @@ func (c *vectorCache) load(ctx context.Context, d *DB) ([]embedding, error) {
 	return all, nil
 }
 
-func (c *vectorCache) close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// drop 放掉連線與已載入的向量；呼叫端要先持有 mu。
+func (c *vectorCache) drop() {
 	if c.conn != nil {
 		c.conn.Close()
-		c.conn = nil
 	}
+	c.conn, c.all = nil, nil
 }
 
 // vectorRank 計算 queryVec 與所有符合 f 的記憶向量的 cosine similarity，回傳依相似度由高到低
@@ -218,13 +226,13 @@ func (d *DB) vectorRank(ctx context.Context, queryVec []float32, f filter) ([]in
 		for _, id := range ids {
 			allowed[id] = true
 		}
-		all = slices.DeleteFunc(slices.Clone(all), func(e embedding) bool { return !allowed[e.id] })
+		all = slices.DeleteFunc(slices.Clone(all), func(e memoryVector) bool { return !allowed[e.id] })
 	}
-	query := newEmbedding(0, queryVec)
+	query := NewEmbedding(queryVec)
 	scores := make(map[int64]float64, len(all))
 	ids := make([]int64, len(all))
 	for i, e := range all {
-		ids[i], scores[e.id] = e.id, query.cosine(e)
+		ids[i], scores[e.id] = e.id, query.Cosine(e.Embedding)
 	}
 	sortByScore(ids, scores)
 	return ids, nil

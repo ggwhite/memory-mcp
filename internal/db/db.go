@@ -4,6 +4,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -114,7 +115,9 @@ func Open(path string) (*DB, error) {
 
 // Close 關閉資料庫連線。
 func (d *DB) Close() error {
-	d.vectors.close()
+	d.vectors.mu.Lock()
+	d.vectors.drop()
+	d.vectors.mu.Unlock()
 	return d.db.Close()
 }
 
@@ -346,9 +349,11 @@ func (d *DB) SummariesOlderThan(olderThan, project string) ([]Memory, error) {
 	return d.queryMemories("summaries older than", f.where()+` ORDER BY m.created, m.id`, f.args...)
 }
 
-// RecentMemories 回傳 project 中 typ 類型最新的 limit 筆記憶，由新到舊。
-func (d *DB) RecentMemories(project, typ string, limit int) ([]Memory, error) {
-	return d.queryMemories("recent memories", ` WHERE m.project = ? AND m.type = ?`+newestFirst+` LIMIT ?`, project, typ, limit)
+// RecentMemories 回傳 project 中 types 類型合計最新的 limit 筆記憶，由新到舊。
+func (d *DB) RecentMemories(project string, limit int, types ...string) ([]Memory, error) {
+	list, _ := json.Marshal(types)
+	return d.queryMemories("recent memories", ` WHERE m.project = ? AND m.type IN (SELECT value FROM json_each(?))`+newestFirst+` LIMIT ?`,
+		project, string(list), limit)
 }
 
 // MaxMemoryID 回傳 project 最大的記憶 id，沒有記憶時回 0。

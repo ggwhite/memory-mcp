@@ -44,6 +44,15 @@ func ObservationLine(o Observation, n int) string {
 // maxEvidenceRefs ObservationLine 最多列出的證據 id 數。
 const maxEvidenceRefs = 8
 
+// MemoryIDs 依序列出記憶的 id。
+func MemoryIDs(memories []Memory) []int64 {
+	ids := make([]int64, len(memories))
+	for i, m := range memories {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
 // IDRefs 把 id 列成「#1 #2」。
 func IDRefs(ids []int64) string {
 	refs := make([]string, len(ids))

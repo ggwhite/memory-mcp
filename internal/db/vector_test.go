@@ -22,6 +22,10 @@ func TestEncodeDecodeVector(t *testing.T) {
 	}
 }
 
+func cosineSimilarity(a, b []float32) float64 {
+	return NewEmbedding(a).Cosine(NewEmbedding(b))
+}
+
 func TestCosineSimilarityIdentical(t *testing.T) {
 	v := []float32{1, 2, 3}
 	got := cosineSimilarity(v, v)
