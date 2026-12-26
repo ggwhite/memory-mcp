@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -36,36 +37,30 @@ const (
 	recallHeader     = "## 相關記憶（依本則訊息自動檢索，需要全文用 memory_get）\n"
 )
 
-var recallCmd = &cobra.Command{
-	Use:   "recall",
-	Short: "Inject memories relevant to the current prompt (UserPromptSubmit hook)",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if isHook, _ := cmd.Flags().GetBool("hook"); isHook {
-			runRecallHook(os.Stdin, os.Stdout, os.Stderr, recallTimeout, openLocalDB)
-			return nil
-		}
-		return fmt.Errorf("use --hook")
-	},
-}
-
 func init() {
 	recallCmd.Flags().Bool("hook", false, "Claude Code UserPromptSubmit hook mode: read hook JSON from stdin, print relevant memories, never fail")
 	rootCmd.AddCommand(recallCmd)
 }
 
+var recallCmd = command("recall", "Inject memories relevant to the current prompt (UserPromptSubmit hook)", nil, doRecall)
+
+func doRecall(cmd *cobra.Command, args []string) error {
+	if !on(cmd, "hook") {
+		return fmt.Errorf("use --hook")
+	}
+	debug.SetGCPercent(-1) // 只活幾十毫秒、最多讀 150 份內文，回收記憶體只會拖慢使用者的訊息
+	runRecallHook(os.Stdin, os.Stdout, os.Stderr, recallTimeout, openLocalDB)
+	return nil
+}
+
+type openFunc = func() (*db.DB, error)
+
 // openLocalDB recall 只查本機 DB，設定了 --remote 時回錯誤；不設 embedder，不呼叫 embedding 服務。
 func openLocalDB() (*db.DB, error) {
-	if remoteFlag != "" || os.Getenv("MEMORY_MCP_REMOTE") != "" {
+	if remoteURL() != "" {
 		return nil, errors.New("recall does not support --remote")
 	}
-	path := dbPath
-	if path == "" {
-		path = os.Getenv("MEMORY_MCP_DB")
-	}
-	if path == "" {
-		path = defaultDBPath()
-	}
-	return db.Open(path)
+	return db.Open(resolveDBPath())
 }
 
 // outcome 背景工作的結果；panic 會轉成 err。
@@ -78,142 +73,124 @@ type outcome[T any] struct {
 func spawn[T any](fn func() (T, error)) <-chan outcome[T] {
 	ch := make(chan outcome[T], 1)
 	go func() {
+		var o outcome[T]
 		defer func() {
 			if r := recover(); r != nil {
-				ch <- outcome[T]{err: fmt.Errorf("panic: %v", r)}
+				o.err = fmt.Errorf("panic: %v", r)
 			}
+			ch <- o
 		}()
-		v, err := fn()
-		ch <- outcome[T]{v: v, err: err}
+		o.v, o.err = fn()
 	}()
 	return ch
 }
 
+// recallQuery 一次 recall 的訊息與 session 資訊。
+type recallQuery struct {
+	prompt     string
+	parts      []string // prompt 截斷過時的頭、尾兩段
+	sessionID  string
+	project    string
+	registered bool // 登記過的工作專案
+}
+
 // runRecallHook 在 timeout 內完成檢索；任何錯誤、panic 或逾時只往 stderr 寫一行，stdout 保持空白。
 // 記憶（DB）與筆記（vault）平行查，DB 逾時時仍輸出期限內完成的筆記。
-func runRecallHook(stdin io.Reader, stdout, stderr io.Writer, timeout time.Duration, open func() (*db.DB, error)) {
+func runRecallHook(stdin io.Reader, stdout, stderr io.Writer, timeout time.Duration, open openFunc) {
+	logf := func(format string, args ...any) { fmt.Fprintf(stderr, "memory-mcp recall: "+format+"\n", args...) }
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(stderr, "memory-mcp recall: panic: %v\n", r)
+			logf("panic: %v", r)
 		}
 	}()
-	if os.Getenv(hook.SummarizingEnv) == "1" {
+	if hook.Summarizing() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	timedOut := func() { fmt.Fprintf(stderr, "memory-mcp recall: timeout after %s\n", timeout) }
 
 	var in hook.Input
 	select {
-	case o := <-spawn(func() (hook.Input, error) { return parseRecallInput(stdin) }):
+	case o := <-spawn(func() (in hook.Input, err error) {
+		err = json.NewDecoder(stdin).Decode(&in)
+		return in, err
+	}):
 		if o.err != nil {
-			fmt.Fprintf(stderr, "memory-mcp recall: %v\n", o.err)
+			logf("parse hook input: %v", o.err)
 			return
 		}
 		in = o.v
 	case <-ctx.Done():
-		timedOut()
+		logf("timeout after %s", timeout)
 		return
 	}
-	prompt, parts := recallPrompt(in.Prompt)
-	if prompt == "" {
+	q := recallQuery{sessionID: in.SessionID}
+	if q.prompt, q.parts = recallPrompt(in.Prompt); q.prompt == "" {
 		return
 	}
-	project, registered := hook.Resolve(in.Cwd)
+	q.project, q.registered = hook.Resolve(in.Cwd)
 
-	memCh := spawn(func() ([]db.RecallResult, error) {
-		return recallMemories(ctx, open, prompt, parts, project, registered, in.SessionID)
-	})
+	memCh := spawn(func() ([]db.RecallResult, error) { return recallMemories(ctx, open, q) })
 	// 登記過的工作專案不比對 Obsidian 筆記。
 	var noteCh <-chan outcome[[]noteHit]
-	if !registered {
-		noteCh = spawn(func() ([]noteHit, error) { return recallNotes(ctx, open, prompt, parts, in.SessionID) })
+	if !q.registered {
+		noteCh = spawn(func() ([]noteHit, error) { return recallNotes(ctx, open, q.prompt, q.parts, q.sessionID) })
 	}
-
 	var memories []db.RecallResult
 	var notes []noteHit
-	pending := 1
-	if noteCh != nil {
-		pending++
-	}
-	for pending > 0 {
+	for memCh != nil || noteCh != nil {
 		select {
 		case o := <-memCh:
-			memCh, pending = nil, pending-1
+			memCh, memories = nil, o.v
 			if o.err != nil {
-				fmt.Fprintf(stderr, "memory-mcp recall: %v\n", o.err)
+				logf("%v", o.err)
 			}
-			memories = o.v
 		case o := <-noteCh:
-			noteCh, pending = nil, pending-1
+			noteCh, notes = nil, o.v
 			if o.err != nil {
-				fmt.Fprintf(stderr, "memory-mcp recall: skip ob notes: %v\n", o.err)
+				logf("skip ob notes: %v", o.err)
 			}
-			notes = o.v
 		case <-ctx.Done():
-			timedOut()
-			pending = 0
+			memCh, noteCh = nil, nil
+			logf("timeout after %s", timeout)
 		}
 	}
 	if len(memories) == 0 && len(notes) == 0 {
 		return
 	}
 
-	var b strings.Builder
-	b.WriteString(recallHeader)
-	ids := make([]int64, len(memories))
-	for i, r := range memories {
-		ids[i] = r.ID
-		b.WriteString(db.CompactLine(r.Memory, recallSnippetRune, true))
-		b.WriteByte('\n')
+	out := recallHeader
+	var ids []int64
+	var paths []string
+	for _, r := range memories {
+		ids = append(ids, r.ID)
+		out += db.CompactLine(r.Memory, recallSnippetRune, true) + "\n"
 	}
-	paths := make([]string, len(notes))
-	for i, n := range notes {
-		paths[i] = n.path
-		b.WriteString("- 筆記 " + n.path)
+	for _, n := range notes {
+		paths = append(paths, n.path)
+		out += "- 筆記 " + n.path
 		if n.body {
-			b.WriteString(recallBodyMarker)
+			out += recallBodyMarker
 		}
-		b.WriteByte('\n')
+		out += "\n"
 	}
-	err := hook.AddInjected(in.SessionID, ids)
-	if err == nil {
-		err = hook.AddInjectedNotes(in.SessionID, paths)
+	if err := hook.AddInjected(q.sessionID, ids, paths...); err != nil {
+		logf("save state: %v", err)
 	}
-	if err != nil {
-		fmt.Fprintf(stderr, "memory-mcp recall: save state: %v\n", err)
-	}
-	fmt.Fprint(stdout, b.String())
-}
-
-func parseRecallInput(stdin io.Reader) (hook.Input, error) {
-	var in hook.Input
-	if err := json.NewDecoder(stdin).Decode(&in); err != nil {
-		return in, fmt.Errorf("parse hook input: %w", err)
-	}
-	return in, nil
+	fmt.Fprint(stdout, out)
 }
 
 // systemMarkers Claude Code 以 UserPromptSubmit 送進來的系統訊息（背景任務通知、system reminder、
 // 本機指令輸出）開頭標記，內容與使用者提問無關。
 var systemMarkers = []string{"<task-notification", "<system-reminder", "[SYSTEM NOTIFICATION", "<local-command-", "<command-name>"}
 
-// userText 回傳第一個系統訊息標記之前的使用者文字；整則以標記開頭時回空字串。
-func userText(raw string) string {
-	cut := len(raw)
-	for _, m := range systemMarkers {
-		if i := strings.Index(raw, m); i >= 0 && i < cut {
-			cut = i
-		}
-	}
-	return raw[:cut]
-}
-
-// recallPrompt 剝除系統訊息區塊後去頭尾空白；太短或 / 開頭回空字串；超過 recallMaxPromptRunes 時取頭尾各半，
-// 中間以空白分隔，避免頭尾黏成假的 3 字窗口，並回傳頭、尾兩段供查詢詞分配名額。
+// recallPrompt 只留第一個系統訊息標記之前的使用者文字並去頭尾空白；太短或 / 開頭回空字串；超過
+// recallMaxPromptRunes 時取頭尾各半，中間以空白分隔，避免頭尾黏成假的 3 字窗口，並回傳頭、尾兩段供查詢詞分配名額。
 func recallPrompt(raw string) (string, []string) {
-	prompt := strings.TrimSpace(userText(raw))
+	for _, m := range systemMarkers {
+		raw, _, _ = strings.Cut(raw, m)
+	}
+	prompt := strings.TrimSpace(raw)
 	if utf8.RuneCountInString(prompt) < recallMinRunes || strings.HasPrefix(prompt, "/") {
 		return "", nil
 	}
@@ -222,22 +199,22 @@ func recallPrompt(raw string) (string, []string) {
 		return prompt, nil
 	}
 	half := recallMaxPromptRunes / 2
-	head, tail := string(r[:half]), string(r[len(r)-half:])
-	return head + " " + tail, []string{head, tail}
+	parts := []string{string(r[:half]), string(r[len(r)-half:])}
+	return strings.Join(parts, " "), parts
 }
 
-func recallMemories(ctx context.Context, open func() (*db.DB, error), prompt string, parts []string, project string, registered bool, sessionID string) ([]db.RecallResult, error) {
+func recallMemories(ctx context.Context, open openFunc, q recallQuery) ([]db.RecallResult, error) {
 	d, err := open()
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
 	return d.Recall(ctx, db.RecallOptions{
-		Prompt:          prompt,
-		Parts:           parts,
-		Project:         project,
-		ExcludePersonal: registered,
-		Exclude:         hook.LoadInjected(sessionID),
+		Prompt:          q.prompt,
+		Parts:           q.parts,
+		Project:         q.project,
+		ExcludePersonal: q.registered,
+		Exclude:         hook.LoadInjected(q.sessionID),
 	})
 }
 
@@ -248,27 +225,25 @@ type noteHit struct {
 }
 
 // recallNotes 先比對 vault 筆記檔名，名額有剩再查 DB 的筆記內文索引；vault 不存在回空。
-// 走訪與內文查詢都比整體期限早 recallNoteMargin 放棄：走訪逾時回錯誤，內文查詢逾時只略過內文。
-func recallNotes(ctx context.Context, open func() (*db.DB, error), prompt string, parts []string, sessionID string) ([]noteHit, error) {
+// 走訪與內文查詢都比整體期限早 recallNoteMargin 放棄：走訪逾時回錯誤，內文查詢逾時或出錯只略過內文。
+func recallNotes(ctx context.Context, open openFunc, prompt string, parts []string, sessionID string) ([]noteHit, error) {
 	root, display, ok := obnote.Root()
 	if !ok {
 		return nil, nil
 	}
-	nctx := ctx
 	if dl, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		nctx, cancel = context.WithDeadline(ctx, dl.Add(-recallNoteMargin))
+		ctx, cancel = context.WithDeadline(ctx, dl.Add(-recallNoteMargin))
 		defer cancel()
 	}
-	entries, err := obnote.Load(nctx, root)
+	entries, err := obnote.Load(ctx, root)
 	if err != nil {
 		return nil, err
 	}
-	seen := hook.LoadInjectedNotes(sessionID)
 	exclude := make(map[string]bool)
-	for _, e := range entries {
-		if seen[display+"/"+e.Rel] {
-			exclude[e.Rel] = true
+	for p := range hook.LoadInjectedNotes(sessionID) {
+		if rel, ok := strings.CutPrefix(p, display+"/"); ok {
+			exclude[rel] = true
 		}
 	}
 	var out []noteHit
@@ -279,40 +254,25 @@ func recallNotes(ctx context.Context, open func() (*db.DB, error), prompt string
 	if len(out) >= recallNoteLimit {
 		return out, nil
 	}
-	// 內文索引裡可能有不在 entries 的筆記（泛用檔名），已注入的一併排除。
-	for p := range seen {
-		if rel, ok := strings.CutPrefix(p, display+"/"); ok {
-			exclude[rel] = true
-		}
-	}
-	return append(out, recallNoteBodies(nctx, open, display, prompt, parts, exclude, recallNoteLimit-len(out))...), nil
-}
-
-// recallNoteBodies 查筆記內文索引，略過泛用檔名與 MEMORY_MCP_OB_EXCLUDE 的資料夾；
-// 開 DB 或查詢在 ctx 期限內沒完成、或出錯都回空，不影響檔名結果。
-func recallNoteBodies(ctx context.Context, open func() (*db.DB, error), display, prompt string, parts []string, exclude map[string]bool, limit int) []noteHit {
-	ch := spawn(func() ([]db.ObHit, error) {
+	select {
+	case o := <-spawn(func() ([]db.ObHit, error) {
 		d, err := open()
 		if err != nil {
 			return nil, err
 		}
 		defer d.Close()
 		return d.ObRecall(ctx, db.ObRecallOptions{
-			Prompt: prompt, Parts: parts, Exclude: exclude, Limit: limit,
+			Prompt: prompt, Parts: parts, Exclude: exclude, Limit: recallNoteLimit - len(out),
 			ExcludePrefixes: obindex.ExcludeFromEnv(),
 			SkipPath:        obnote.GenericNote,
 		})
-	})
-	select {
-	case o := <-ch:
-		var out []noteHit
+	}):
 		for _, h := range o.v {
 			out = append(out, noteHit{path: display + "/" + h.Path, body: true})
 		}
-		return out
 	case <-ctx.Done():
-		return nil
 	}
+	return out, nil
 }
 
 var contextLineID = regexp.MustCompile(`(?m)^- #(\d+) `)

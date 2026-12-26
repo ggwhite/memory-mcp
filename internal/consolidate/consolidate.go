@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/ggwhite/memory-mcp/internal/db"
 	"github.com/ggwhite/memory-mcp/internal/llm"
@@ -57,11 +56,7 @@ type Cluster struct {
 
 // IDs 依序列出成員 id。
 func (c Cluster) IDs() []int64 {
-	ids := make([]int64, len(c.Members))
-	for i, m := range c.Members {
-		ids[i] = m.ID
-	}
-	return ids
+	return db.MemoryIDs(c.Members)
 }
 
 // Failure 一個群組的 LLM 呼叫失敗（含 llm.ErrBudget）；該群組整個跳過，不退回啟發式。
@@ -181,27 +176,15 @@ func groupCluster(ctx context.Context, client llm.Client, c Cluster) ([]group, s
 		return nil, "", err
 	}
 	// 驗證回覆：只保留群組內的 id；同一 id 只算在第一個出現的組；少於 2 筆或 canonical 空白的組丟掉。
-	members := make(map[int64]bool, len(c.Members))
-	for _, m := range c.Members {
-		members[m.ID] = true
-	}
-	used := make(map[int64]bool)
+	free := c.IDs()
 	var out []group
 	for _, g := range reply.Groups {
 		canonical := strings.TrimSpace(g.Canonical)
-		var ids []int64
-		for _, id := range g.IDs {
-			if members[id] && !used[id] && !slices.Contains(ids, id) {
-				ids = append(ids, id)
-			}
-		}
+		ids := slices.DeleteFunc(db.SortedIDs(g.IDs), func(id int64) bool { return !slices.Contains(free, id) })
 		if len(ids) < 2 || canonical == "" {
 			continue
 		}
-		for _, id := range ids {
-			used[id] = true
-		}
-		slices.Sort(ids)
+		free = slices.DeleteFunc(free, func(id int64) bool { return slices.Contains(ids, id) })
 		out = append(out, group{ids: ids, canonical: canonical})
 	}
 	return out, "llm:" + client.Name(), nil
@@ -216,21 +199,14 @@ const systemPrompt = `你負責整併重複的記憶。輸入是一群內容相�
 - canonical 用該組成員的主要語言（多數成員使用的語言）撰寫，一句話，保留具體識別資訊（指令、路徑、工具名）。
 輸出格式：{"groups":[{"ids":[1,2],"canonical":"..."}]}`
 
-const dataClose = "</memories>"
-
-// escape 改寫記憶內容中的 </memories>，避免資料提早關閉區塊（與 mental 套件同作法）。
-func escape(s string) string {
-	return strings.ReplaceAll(s, dataClose, "</ memories>")
-}
-
 // buildPrompt 列出群組成員（依時間由舊到新），每筆附 id 與日期，全部包在 <memories> 區塊內當資料。
 func buildPrompt(c Cluster) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "project: %s，type: %s。以下記憶只能使用這些 id：\n\n<memories>\n", c.Project, c.Type)
 	for _, m := range c.Members {
-		fmt.Fprintf(&b, "#%d（%s）%s\n", m.ID, m.Created.UTC().Format("2006-01-02"), escape(db.Snippet(m.Content, promptMemberRunes)))
+		fmt.Fprintf(&b, "#%d（%s）%s\n", m.ID, m.Created.UTC().Format("2006-01-02"), llm.EscapeData(db.Snippet(m.Content, promptMemberRunes)))
 	}
-	b.WriteString(dataClose + "\n")
+	b.WriteString(llm.DataClose + "\n")
 	return b.String()
 }
 
@@ -262,7 +238,7 @@ func (pl *planner) add(c Cluster, g group, source string) {
 			continue
 		}
 		// 多筆重疊時只更新第一筆（id 最小），其餘維持原樣。
-		union := sortedUnion(o.Evidence, g.ids)
+		union := db.SortedIDs(o.Evidence, g.ids)
 		hash := db.EvidenceHash(union)
 		if hash == o.EvidenceHash {
 			pl.unchanged++
@@ -298,26 +274,7 @@ func (pl *planner) collect(res *Result) {
 }
 
 func overlaps(a, b []int64) bool {
-	for _, id := range b {
-		if slices.Contains(a, id) {
-			return true
-		}
-	}
-	return false
-}
-
-func sortedUnion(a, b []int64) []int64 {
-	out := append(slices.Clone(a), b...)
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// Apply 在單一 transaction 寫入 Propose 的提案，回傳每筆 observation id。呼叫前應先寫備份。
-func Apply(d *db.DB, proposals []db.Observation) ([]int64, error) {
-	if len(proposals) == 0 {
-		return nil, nil
-	}
-	return d.SaveObservations(proposals)
+	return slices.ContainsFunc(b, func(id int64) bool { return slices.Contains(a, id) })
 }
 
 // cluster 對所有候選兩兩比較，相似度達門檻就 union，回傳成員數 ≥ 2 的群組（依最舊成員排序）。
@@ -338,32 +295,21 @@ func cluster(ctx context.Context, cs []db.Candidate, th Thresholds, maxSize int)
 		}
 		return parent[i]
 	}
-	grams := make([]map[string]bool, len(cs))
-	for i, c := range cs {
-		grams[i] = trigrams(c.Content)
-	}
-	sim := func(i, j int) bool { return similar(cs[i], cs[j], grams[i], grams[j], th) }
+	features := featuresOf(cs)
+	sim := func(i, j int) bool { return features[i].similar(features[j], th) }
 	for i := range cs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		for j := i + 1; j < len(cs); j++ {
-			if sim(i, j) {
-				parent[find(j)] = find(i)
+			if a, b := find(i), find(j); a != b && sim(i, j) { // 已在同一群就不必再比
+				parent[b] = a
 			}
 		}
 	}
-	byRoot := make(map[int]int)
-	var comps [][]int // 每個連通分量的成員索引，由舊到新
+	comps := make(map[int][]int) // 每個連通分量的成員索引，由舊到新
 	for i := range cs {
-		r := find(i)
-		idx, ok := byRoot[r]
-		if !ok {
-			idx = len(comps)
-			byRoot[r] = idx
-			comps = append(comps, nil)
-		}
-		comps[idx] = append(comps[idx], i)
+		comps[find(i)] = append(comps[find(i)], i)
 	}
 	var groups [][]int
 	for _, comp := range comps {
@@ -418,46 +364,69 @@ func splitCluster(ctx context.Context, comp []int, maxSize int, sim func(i, j in
 	return subs, nil
 }
 
+// feature 一筆候選用來比對相似度的資料，每筆只算一次。
+type feature struct {
+	model string // 沒有向量時為空
+	vec   []float32
+	emb   db.Embedding
+	grams []int32 // 字元 trigram 的編號，由小到大、不重複
+}
+
+// featuresOf 正規化每筆內容（轉小寫、連續空白壓成一個空格）後切成字元 trigram。以 rune 切分，
+// 中日韓文字不需斷詞也能比較；不足 3 個 rune 時以整段為唯一元素。
+func featuresOf(cs []db.Candidate) []feature {
+	ids := make(map[[3]rune]int32)
+	out := make([]feature, len(cs))
+	for i, c := range cs {
+		r := []rune(strings.Join(strings.Fields(strings.ToLower(c.Content)), " "))
+		if n := len(r); n == 1 || n == 2 {
+			r = append(r, -1, -1)[:3]
+		}
+		var grams []int32
+		for k := 0; k+3 <= len(r); k++ {
+			key := [3]rune(r[k : k+3])
+			id, ok := ids[key]
+			if !ok {
+				id = int32(len(ids))
+				ids[key] = id
+			}
+			grams = append(grams, id)
+		}
+		slices.Sort(grams)
+		out[i] = feature{model: c.Model, vec: c.Vector, emb: db.NewEmbedding(c.Vector), grams: slices.Compact(grams)}
+	}
+	return out
+}
+
 // similar 兩筆都有同模型、同維度的向量時用 cosine，否則用 trigram Jaccard。
-func similar(a, b db.Candidate, ga, gb map[string]bool, th Thresholds) bool {
-	if a.Vector != nil && b.Vector != nil && a.Model == b.Model && len(a.Vector) == len(b.Vector) {
-		return db.CosineSimilarity(a.Vector, b.Vector) >= th.Cosine
+func (a feature) similar(b feature, th Thresholds) bool {
+	if a.vec != nil && b.vec != nil && a.model == b.model && len(a.vec) == len(b.vec) {
+		return a.emb.Cosine(b.emb) >= th.Cosine
 	}
-	return jaccard(ga, gb) >= th.Trigram
+	// Jaccard 不可能超過兩者大小的比值，差太多就不必數交集。
+	small, large := min(len(a.grams), len(b.grams)), max(len(a.grams), len(b.grams))
+	if small == 0 || float64(small)/float64(large) < th.Trigram {
+		return false
+	}
+	return jaccard(a.grams, b.grams) >= th.Trigram
 }
 
-// TrigramSimilarity 回傳兩段文字字元 trigram 集合的 Jaccard 相似度（0~1）。以 rune 切分，
-// 中日韓文字不需斷詞也能比較；比較前轉小寫並把連續空白壓成一個空格。
-func TrigramSimilarity(a, b string) float64 {
-	return jaccard(trigrams(a), trigrams(b))
-}
-
-// trigrams 回傳正規化後文字的字元 trigram 集合；不足 3 個 rune 時以整段為唯一元素。
-func trigrams(s string) map[string]bool {
-	s = strings.Join(strings.FieldsFunc(strings.ToLower(s), unicode.IsSpace), " ")
-	r := []rune(s)
-	set := make(map[string]bool)
-	if len(r) == 0 {
-		return set
-	}
-	if len(r) < 3 {
-		set[s] = true
-		return set
-	}
-	for i := 0; i+3 <= len(r); i++ {
-		set[string(r[i:i+3])] = true
-	}
-	return set
-}
-
-func jaccard(a, b map[string]bool) float64 {
+// jaccard 兩個已排序集合的交集與聯集大小比（0~1）。
+func jaccard(a, b []int32) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}
 	inter := 0
-	for g := range a {
-		if b[g] {
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		x, y := a[i], b[j]
+		if x == y {
 			inter++
+		}
+		if x <= y {
+			i++
+		}
+		if y <= x {
+			j++
 		}
 	}
 	return float64(inter) / float64(len(a)+len(b)-inter)

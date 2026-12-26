@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -32,6 +33,7 @@ type injectedState struct {
 	Notes []string `json:"notes,omitempty"`
 }
 
+// loadState 讀取狀態檔；檔案不存在或壞掉回零值。
 func loadState(sessionID string) injectedState {
 	var st injectedState
 	path := InjectedPath(sessionID)
@@ -39,89 +41,51 @@ func loadState(sessionID string) injectedState {
 		return st
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return st
-	}
-	if json.Unmarshal(data, &st) != nil {
+	if err != nil || json.Unmarshal(data, &st) != nil {
 		return injectedState{}
 	}
 	return st
 }
 
-// LoadInjected 讀取 session 已注入的記憶 id；檔案不存在或壞掉回空集合。
-func LoadInjected(sessionID string) map[int64]bool {
-	out := make(map[int64]bool)
-	for _, id := range loadState(sessionID).IDs {
-		out[id] = true
+func setOf[T comparable](items []T) map[T]bool {
+	out := make(map[T]bool, len(items))
+	for _, v := range items {
+		out[v] = true
 	}
 	return out
+}
+
+// LoadInjected 讀取 session 已注入的記憶 id。
+func LoadInjected(sessionID string) map[int64]bool {
+	return setOf(loadState(sessionID).IDs)
 }
 
 // LoadInjectedNotes 讀取 session 已注入的筆記路徑。
 func LoadInjectedNotes(sessionID string) map[string]bool {
-	out := make(map[string]bool)
-	for _, n := range loadState(sessionID).Notes {
-		out[n] = true
-	}
-	return out
+	return setOf(loadState(sessionID).Notes)
 }
 
-// AddInjected 把記憶 id 併入 session 狀態檔；session_id 為空時不做事。
-func AddInjected(sessionID string, ids []int64) error {
-	return addInjected(sessionID, ids, nil)
-}
-
-// AddInjectedNotes 把筆記路徑併入 session 狀態檔；session_id 為空時不做事。
-func AddInjectedNotes(sessionID string, notes []string) error {
-	return addInjected(sessionID, nil, notes)
-}
-
-// addInjected 合併後先寫暫存檔再 rename。
-func addInjected(sessionID string, ids []int64, notes []string) error {
+// AddInjected 把記憶 id 與筆記路徑併入 session 狀態檔；session_id 為空或沒有新項目時不做事。
+func AddInjected(sessionID string, ids []int64, notes ...string) error {
 	path := InjectedPath(sessionID)
 	if path == "" || len(ids)+len(notes) == 0 {
 		return nil
 	}
 	st := loadState(sessionID)
-	seenID := make(map[int64]bool)
-	for _, id := range st.IDs {
-		seenID[id] = true
-	}
-	for _, id := range ids {
-		if !seenID[id] {
-			seenID[id] = true
-			st.IDs = append(st.IDs, id)
-		}
-	}
-	seenNote := make(map[string]bool)
-	for _, n := range st.Notes {
-		seenNote[n] = true
-	}
-	for _, n := range notes {
-		if !seenNote[n] {
-			seenNote[n] = true
-			st.Notes = append(st.Notes, n)
-		}
-	}
+	st.IDs, st.Notes = merge(st.IDs, ids), merge(st.Notes, notes)
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	return WriteFile(path, data)
+}
+
+// merge 把 add 中還沒有的項目接在 have 後面。
+func merge[T comparable](have, add []T) []T {
+	for _, v := range add {
+		if !slices.Contains(have, v) {
+			have = append(have, v)
+		}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".recall-*.tmp")
-	if err != nil {
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return have
 }

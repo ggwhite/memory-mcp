@@ -7,7 +7,6 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 
@@ -24,200 +23,178 @@ func NewServer(s db.Store) *Server {
 	return &Server{store: s}
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+// statusError 帶有 HTTP 狀態碼的錯誤；其他錯誤一律回 500。
+type statusError struct {
+	status int
+	error
 }
 
-func writeErr(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+func withStatus(status int, err error) error {
+	if err == nil {
+		return nil
+	}
+	return statusError{status, err}
+}
+
+// plainText 不轉 JSON、直接以純文字回傳的內容。
+type plainText string
+
+// handle 把回傳值寫成 JSON（plainText 則為純文字），錯誤寫成 {"error": "..."}。
+func handle(fn func(r *http.Request) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		v, err := fn(r)
+		if text, ok := v.(plainText); ok && err == nil {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Write([]byte(text))
+			return
+		}
+		status := http.StatusOK
+		if err != nil {
+			status = http.StatusInternalServerError
+			var se statusError
+			if errors.As(err, &se) {
+				status = se.status
+			}
+			v = map[string]string{"error": err.Error()}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(v)
+	}
+}
+
+func decode(r *http.Request, v any) error {
+	return withStatus(http.StatusBadRequest, json.NewDecoder(r.Body).Decode(v))
+}
+
+func pathID(r *http.Request) (int64, error) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, withStatus(http.StatusBadRequest, err)
+}
+
+// queryInt 讀整數參數，沒有或格式不對時為 0。
+func queryInt(r *http.Request, key string) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get(key))
+	return n
 }
 
 // Handler 建立掛好所有路由的 http.Handler。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-
-	mux.HandleFunc("POST /v1/store", func(w http.ResponseWriter, r *http.Request) {
-		var mem db.Memory
-		if err := json.NewDecoder(r.Body).Decode(&mem); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := db.CheckProject(mem.Type, mem.Project); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		id, err := s.store.Store(&mem)
-		if errors.Is(err, db.ErrSupersededNotFound) {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		out := map[string]any{"id": id, "redacted": mem.Redacted}
-		if len(mem.Supersedes) > 0 {
-			out["deleted"] = mem.Supersedes
-		}
-		writeJSON(w, http.StatusOK, out)
-	})
-
-	mux.HandleFunc("GET /v1/memories", func(w http.ResponseWriter, r *http.Request) {
-		ids, err := db.ParseIDs(r.URL.Query().Get("ids"))
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		memories, err := s.store.GetMany(ids)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, memories)
-	})
-
-	mux.HandleFunc("GET /v1/memories/{id}/timeline", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		q := r.URL.Query()
-		before, _ := strconv.Atoi(q.Get("before"))
-		after, _ := strconv.Atoi(q.Get("after"))
-		memories, err := s.store.Timeline(id, before, after)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, memories)
-	})
-
-	mux.HandleFunc("GET /v1/memories/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		m, err := s.store.Get(id)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, m)
-	})
-
-	mux.HandleFunc("PUT /v1/memories/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		var body struct {
-			Content string `json:"content"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := s.store.Update(id, body.Content); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"updated": true})
-	})
-
-	mux.HandleFunc("DELETE /v1/memories/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := s.store.Delete(id); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
-	})
-
-	mux.HandleFunc("GET /v1/search", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		results, err := s.store.Search(db.SearchOptions{
-			Query: q.Get("q"), Type: q.Get("type"), Limit: limit,
-			Since: q.Get("since"), Until: q.Get("until"),
-		})
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, results)
-	})
-
-	mux.HandleFunc("GET /v1/list", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		memories, err := s.store.List(db.ListOptions{
-			Type: q.Get("type"), Limit: limit, Since: q.Get("since"),
-		})
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, memories)
-	})
-
-	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, r *http.Request) {
-		s, err := s.store.Stats()
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, s)
-	})
-
-	mux.HandleFunc("GET /v1/context", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		summary, err := s.store.Context(db.ContextOptions{
-			Type: q.Get("type"), Project: q.Get("project"), Limit: limit, Full: q.Get("full") == "1",
-		})
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprint(w, summary)
-	})
-
-	mux.HandleFunc("GET /v1/export", func(w http.ResponseWriter, r *http.Request) {
-		memories, err := s.store.ExportAll()
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, memories)
-	})
-
-	mux.HandleFunc("POST /v1/import", func(w http.ResponseWriter, r *http.Request) {
-		var memories []db.Memory
-		if err := json.NewDecoder(r.Body).Decode(&memories); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := db.CheckImport(memories); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		n, err := s.store.ImportBatch(memories)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]int{"imported": n})
-	})
-
+	for pattern, fn := range map[string]func(r *http.Request) (any, error){
+		"POST /v1/store":                 s.storeMemory,
+		"GET /v1/memories":               s.getMany,
+		"GET /v1/memories/{id}/timeline": s.timeline,
+		"GET /v1/memories/{id}":          s.get,
+		"PUT /v1/memories/{id}":          s.update,
+		"DELETE /v1/memories/{id}":       s.delete,
+		"GET /v1/search":                 s.search,
+		"GET /v1/list":                   s.list,
+		"GET /v1/stats":                  func(*http.Request) (any, error) { return s.store.Stats() },
+		"GET /v1/context":                s.context,
+		"GET /v1/export":                 func(*http.Request) (any, error) { return s.store.ExportAll() },
+		"POST /v1/import":                s.importBatch,
+	} {
+		mux.HandleFunc(pattern, handle(fn))
+	}
 	return mux
+}
+
+func (s *Server) storeMemory(r *http.Request) (any, error) {
+	var mem db.Memory
+	if err := decode(r, &mem); err != nil {
+		return nil, err
+	}
+	if err := db.CheckProject(mem.Type, mem.Project); err != nil {
+		return nil, withStatus(http.StatusBadRequest, err)
+	}
+	id, err := s.store.Store(&mem)
+	if errors.Is(err, db.ErrSupersededNotFound) {
+		return nil, withStatus(http.StatusNotFound, err)
+	}
+	out := map[string]any{"id": id, "redacted": mem.Redacted}
+	if len(mem.Supersedes) > 0 {
+		out["deleted"] = mem.Supersedes
+	}
+	return out, err
+}
+
+func (s *Server) getMany(r *http.Request) (any, error) {
+	ids, err := db.ParseIDs(r.URL.Query().Get("ids"))
+	if err != nil {
+		return nil, withStatus(http.StatusBadRequest, err)
+	}
+	return s.store.GetMany(ids)
+}
+
+func (s *Server) timeline(r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	memories, err := s.store.Timeline(id, queryInt(r, "before"), queryInt(r, "after"))
+	return memories, withStatus(http.StatusNotFound, err)
+}
+
+func (s *Server) get(r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	m, err := s.store.Get(id)
+	return m, withStatus(http.StatusNotFound, err)
+}
+
+func (s *Server) update(r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"updated": true}, s.store.Update(id, body.Content)
+}
+
+func (s *Server) delete(r *http.Request) (any, error) {
+	id, err := pathID(r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{"deleted": true}, s.store.Delete(id)
+}
+
+func (s *Server) search(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	return s.store.Search(db.SearchOptions{
+		Query: q.Get("q"), Type: q.Get("type"), Limit: queryInt(r, "limit"), Since: q.Get("since"), Until: q.Get("until"),
+	})
+}
+
+func (s *Server) list(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	return s.store.List(db.ListOptions{Type: q.Get("type"), Limit: queryInt(r, "limit"), Since: q.Get("since")})
+}
+
+func (s *Server) context(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	summary, err := s.store.Context(db.ContextOptions{
+		Type: q.Get("type"), Project: q.Get("project"), Limit: queryInt(r, "limit"), Full: q.Get("full") == "1",
+	})
+	return plainText(summary), err
+}
+
+func (s *Server) importBatch(r *http.Request) (any, error) {
+	var memories []db.Memory
+	if err := decode(r, &memories); err != nil {
+		return nil, err
+	}
+	if err := db.CheckImport(memories); err != nil {
+		return nil, withStatus(http.StatusBadRequest, err)
+	}
+	n, err := s.store.ImportBatch(memories)
+	return map[string]int{"imported": n}, err
 }

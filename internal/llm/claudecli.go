@@ -1,10 +1,12 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/ggwhite/memory-mcp/internal/hook"
@@ -23,15 +25,12 @@ type ClaudeCLI struct {
 func (c *ClaudeCLI) Complete(ctx context.Context, req Request) (string, error) {
 	ctx, cancel := withTierTimeout(ctx, req.Tier)
 	defer cancel()
-	command := c.Command
-	if command == "" {
-		command = "claude"
-	}
 	prompt := req.Prompt
 	if req.System != "" {
 		prompt = req.System + "\n\n" + prompt
 	}
-	cmd := exec.CommandContext(ctx, command, "-p", "--model", c.Model(req.Tier), "--no-session-persistence", "--tools", "", "--strict-mcp-config")
+	cmd := exec.CommandContext(ctx, cmp.Or(c.Command, "claude"), "-p", "--model", c.Model(req.Tier),
+		"--no-session-persistence", "--tools", "", "--strict-mcp-config")
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = append(childEnv(os.Environ()), hook.SummarizingEnv+"=1")
 	out, err := cmd.Output()
@@ -50,14 +49,9 @@ func childEnv(env []string) []string {
 	if os.Getenv(KeepAPIKeyEnv) == "1" {
 		return env
 	}
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") || strings.HasPrefix(kv, "ANTHROPIC_AUTH_TOKEN=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
+	return slices.DeleteFunc(env, func(kv string) bool {
+		return strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") || strings.HasPrefix(kv, "ANTHROPIC_AUTH_TOKEN=")
+	})
 }
 
 // Name 見 Client。

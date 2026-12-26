@@ -364,7 +364,7 @@ func TestRecallPromptCap(t *testing.T) {
 		}
 		start := time.Now()
 		out, errs := runRecall(env, hookJSON("long-"+name, env.work, long), time.Second)
-		if el := time.Since(start); el > 100*time.Millisecond {
+		if el := time.Since(start); !raceEnabled && el > 100*time.Millisecond {
 			t.Errorf("%s: took %s", name, el)
 		}
 		if !strings.Contains(out, "- #1 ") {
@@ -402,7 +402,7 @@ func TestRecallPromptDiverseHeadQuestionLast(t *testing.T) {
 	env := setupRecall(t)
 	start := time.Now()
 	out, errs := runRecall(env, hookJSON("diverse", env.work, log+"305-qa 年度報稅匯出又卡住了"), time.Second)
-	if el := time.Since(start); el > 100*time.Millisecond {
+	if el := time.Since(start); !raceEnabled && el > 100*time.Millisecond {
 		t.Errorf("took %s", el)
 	}
 	if !strings.Contains(out, "- #1 ") {

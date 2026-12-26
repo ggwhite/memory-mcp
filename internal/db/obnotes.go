@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -46,10 +46,6 @@ type ObRecallOptions struct {
 
 const (
 	obRecallCandidates = 50
-	// 門檻用真實 vault 校準，寧可漏不可亂給；意義同 recallMinScore 等。
-	obRecallMinScore = 10.0
-	obRecallMinUnits = 2
-	obRecallMinRatio = 0.6
 	// obSnippetRunes ob-search 片段長度；obSnippetLead 命中處前面保留的字數。
 	obSnippetRunes = 80
 	obSnippetLead  = 20
@@ -58,33 +54,23 @@ const (
 // UnderPrefix rel（/ 分隔）是否落在任一資料夾前綴內：以資料夾邊界比對、不分大小寫
 // （macOS 檔案系統不分大小寫）。同步與查詢共用。
 func UnderPrefix(rel string, prefixes []string) bool {
-	r := strings.ToLower(rel)
-	for _, p := range prefixes {
-		p = strings.ToLower(p)
-		if r == p || strings.HasPrefix(r, p+"/") {
-			return true
-		}
-	}
-	return false
+	r := strings.ToLower(rel) + "/"
+	return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(r, strings.ToLower(p)+"/") })
 }
 
 // ObNoteStates 回傳所有已索引筆記的 mtime／size，供增量同步比對。
 func (d *DB) ObNoteStates(ctx context.Context) (map[string]ObNoteState, error) {
-	rows, err := d.db.QueryContext(ctx, `SELECT path, mtime, size FROM ob_notes`)
+	notes, err := collect(ctx, d, func(rows *sql.Rows, n *ObNote) error {
+		return rows.Scan(&n.Path, &n.Mtime, &n.Size)
+	}, `SELECT path, mtime, size FROM ob_notes`)
 	if err != nil {
 		return nil, fmt.Errorf("ob states: %w", err)
 	}
-	defer rows.Close()
-	out := make(map[string]ObNoteState)
-	for rows.Next() {
-		var p string
-		var s ObNoteState
-		if err := rows.Scan(&p, &s.Mtime, &s.Size); err != nil {
-			return nil, fmt.Errorf("ob states scan: %w", err)
-		}
-		out[p] = s
+	out := make(map[string]ObNoteState, len(notes))
+	for _, n := range notes {
+		out[n.Path] = ObNoteState{n.Mtime, n.Size}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ApplyObNotes 在同一個 transaction 內 upsert 與刪除筆記；FTS 由 trigger 同步。
@@ -122,73 +108,29 @@ func (d *DB) RebuildObNotesFTS(ctx context.Context) error {
 // ObRecall 以 recall 的切詞規則（trigram OR、bm25 加 2 字詞加分）檢索筆記內文，
 // 只回過門檻的前 Limit 筆。不呼叫 embedding 服務；ctx 逾時會中斷查詢。
 func (d *DB) ObRecall(ctx context.Context, opts ObRecallOptions) ([]ObHit, error) {
-	terms := recallTermsFor(opts.Prompt, opts.Parts)
-	if len(terms) == 0 {
+	m := newMatcher(opts.Prompt, opts.Parts)
+	if m.query == "" {
 		return nil, nil
 	}
-	phrases := make([]string, len(terms))
-	for i, t := range terms {
-		phrases[i] = ftsQuery(t)
-	}
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT n.path, n.title, n.body, f.rank
-		FROM ob_notes_fts f
-		JOIN ob_notes n ON n.id = f.rowid
-		WHERE ob_notes_fts MATCH ?
-		ORDER BY f.rank LIMIT ?`,
-		strings.Join(phrases, " OR "), obRecallCandidates+len(opts.Exclude))
+	cands, err := collect(ctx, d, func(rows *sql.Rows, h *ObHit) error {
+		var title, body string
+		var rank float64
+		err := rows.Scan(&h.Path, &title, &body, &rank)
+		if err != nil {
+			return err
+		}
+		if UnderPrefix(h.Path, opts.ExcludePrefixes) || (opts.SkipPath != nil && opts.SkipPath(h.Path)) {
+			return errSkip
+		}
+		h.Score, h.Units, err = m.score(rank, title, body)
+		return err
+	}, `SELECT n.path, n.title, n.body, f.rank FROM ob_notes_fts f JOIN ob_notes n ON n.id = f.rowid
+		WHERE ob_notes_fts MATCH ? ORDER BY f.rank LIMIT ?`, m.query, obRecallCandidates+len(opts.Exclude))
 	if err != nil {
 		return nil, fmt.Errorf("ob recall: %w", err)
 	}
-	defer rows.Close()
-
-	segs := recallSegments(opts.Prompt)
-	var cands []ObHit
-	for rows.Next() {
-		var h ObHit
-		var title, body string
-		var rank float64
-		if err := rows.Scan(&h.Path, &title, &body, &rank); err != nil {
-			return nil, fmt.Errorf("ob recall scan: %w", err)
-		}
-		if UnderPrefix(h.Path, opts.ExcludePrefixes) || (opts.SkipPath != nil && opts.SkipPath(h.Path)) {
-			continue
-		}
-		var bonus float64
-		h.Units, bonus = scoreUnits(segs, strings.ToLower(title+"\n"+body))
-		h.Score = -rank + bonus
-		cands = append(cands, h)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return obRecallFilter(cands, opts), nil
-}
-
-// obRecallFilter 套門檻、排除已注入路徑並依分數取前 Limit 筆；比例門檻以排除前的最高分為基準。
-func obRecallFilter(cands []ObHit, opts ObRecallOptions) []ObHit {
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = recallDefaultLimit
-	}
-	var top float64
-	for _, c := range cands {
-		top = max(top, c.Score)
-	}
-	var out []ObHit
-	for _, c := range cands {
-		if opts.Exclude[c.Path] {
-			continue
-		}
-		if c.Score >= obRecallMinScore && c.Units >= obRecallMinUnits && c.Score >= top*obRecallMinRatio {
-			out = append(out, c)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out
+	hits := slices.DeleteFunc(cands, func(h ObHit) bool { return opts.Exclude[h.Path] || !m.passes(h.Score, h.Units) })
+	return best(hits, opts.Limit, func(h ObHit) float64 { return h.Score }), nil
 }
 
 // ObSearch 手動搜尋筆記內文：空白分隔的詞全部要出現（不分大小寫），3 字以上的詞走 FTS5
@@ -209,68 +151,50 @@ func (d *DB) ObSearch(ctx context.Context, query string, limit int, excludePrefi
 			short = append(short, w)
 		}
 	}
-	var rows *sql.Rows
-	var err error
+	from, args := `ob_notes n ORDER BY n.path`, []any(nil)
 	if len(long) > 0 {
-		rows, err = d.db.QueryContext(ctx, `
-			SELECT n.path, n.title, n.body
-			FROM ob_notes_fts f
-			JOIN ob_notes n ON n.id = f.rowid
-			WHERE ob_notes_fts MATCH ?
-			ORDER BY f.rank`, ftsQuery(strings.Join(long, " ")))
-	} else {
-		rows, err = d.db.QueryContext(ctx, `SELECT path, title, body FROM ob_notes ORDER BY path`)
+		from = `ob_notes_fts f JOIN ob_notes n ON n.id = f.rowid WHERE ob_notes_fts MATCH ? ORDER BY f.rank`
+		args = []any{ftsPhrases(long, " ")}
 	}
+	found := 0
+	out, err := collect(ctx, d, func(rows *sql.Rows, h *ObHit) error {
+		if found == limit {
+			return errStop
+		}
+		var title, body string
+		if err := rows.Scan(&h.Path, &title, &body); err != nil {
+			return err
+		}
+		hay := lower(title + "\n" + body)
+		missing := func(w string) bool { return !strings.Contains(hay, w) }
+		if UnderPrefix(h.Path, excludePrefixes) || slices.ContainsFunc(short, missing) {
+			return errSkip
+		}
+		h.Snippet = obSnippet(body, words)
+		found++
+		return nil
+	}, `SELECT n.path, n.title, n.body FROM `+from, args...)
 	if err != nil {
 		return nil, fmt.Errorf("ob search: %w", err)
 	}
-	defer rows.Close()
-
-	var out []ObHit
-	for rows.Next() && len(out) < limit {
-		var path, title, body string
-		if err := rows.Scan(&path, &title, &body); err != nil {
-			return nil, fmt.Errorf("ob search scan: %w", err)
-		}
-		hay := strings.ToLower(title + "\n" + body)
-		if UnderPrefix(path, excludePrefixes) || !containsAll(hay, short) {
-			continue
-		}
-		out = append(out, ObHit{Path: path, Snippet: obSnippet(body, words)})
-	}
-	return out, rows.Err()
-}
-
-func containsAll(hay string, words []string) bool {
-	for _, w := range words {
-		if !strings.Contains(hay, w) {
-			return false
-		}
-	}
-	return true
+	return out, nil
 }
 
 // obSnippet 取 body 中第一個命中詞附近約 obSnippetRunes 字（空白壓成單一空格）；
 // 內文沒有命中（例如只命中標題）時取開頭。
 func obSnippet(body string, words []string) string {
+	low := strings.ToLower(body)
 	orig := []rune(body)
-	low := []rune(strings.ToLower(body))
-	if len(low) != len(orig) {
-		orig = low
+	if utf8.RuneCountInString(low) != len(orig) {
+		orig = []rune(low)
 	}
-	lowStr := string(low)
-	pos := -1
+	first := -1 // 最前面的命中處，以 byte 計
 	for _, w := range words {
-		if i := strings.Index(lowStr, w); i >= 0 {
-			if p := utf8.RuneCountInString(lowStr[:i]); pos < 0 || p < pos {
-				pos = p
-			}
+		if i := strings.Index(low, w); i >= 0 && (first < 0 || i < first) {
+			first = i
 		}
 	}
-	start := 0
-	if pos > obSnippetLead {
-		start = pos - obSnippetLead
-	}
+	start := max(utf8.RuneCountInString(low[:max(first, 0)])-obSnippetLead, 0)
 	end := min(len(orig), start+obSnippetRunes)
 	s := strings.Join(strings.Fields(string(orig[start:end])), " ")
 	if start > 0 {

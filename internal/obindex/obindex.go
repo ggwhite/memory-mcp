@@ -3,11 +3,14 @@
 package obindex
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -64,19 +67,11 @@ func normalizeExclude(prefixes []string) []string {
 	return out
 }
 
-// fileInfo 走訪到的筆記檔案狀態。
-type fileInfo struct {
-	rel   string
-	path  string
-	state db.ObNoteState
-}
-
 // Sync 增量同步：比對 mtime+size 只重讀變動的檔案，刪除已消失或被排除的筆記。
 // ctx 逾時時已讀進批次的筆記以獨立的短期限寫入，回傳取消錯誤；走訪中有目錄或檔案讀不到
 // （權限、iCloud 同步中）時照常更新，但這次不做任何刪除（無法判斷哪些檔案真的消失）。
-func Sync(ctx context.Context, d *db.DB, root string, opts Options) (Stats, error) {
+func Sync(ctx context.Context, d *db.DB, root string, opts Options) (st Stats, err error) {
 	start := time.Now()
-	var st Stats
 	files, complete, err := walk(ctx, root, normalizeExclude(opts.Exclude))
 	if err != nil {
 		return st, err
@@ -98,18 +93,16 @@ func Sync(ctx context.Context, d *db.DB, root string, opts Options) (Stats, erro
 		batch = batch[:0]
 		return nil
 	}
-	seen := make(map[string]bool, len(files))
+	gone := maps.Clone(known)
 	for _, f := range files {
-		seen[f.rel] = true
+		delete(gone, f.rel)
 		if old, ok := known[f.rel]; ok && !opts.Full && old == f.state {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
-			defer cancel()
-			return st, errors.Join(err, flush(fctx))
+		if ctx.Err() != nil {
+			break
 		}
-		data, err := os.ReadFile(f.path)
+		data, err := os.ReadFile(filepath.Join(root, f.rel))
 		if err != nil {
 			continue // iCloud 未下載的檔案等讀不到就略過
 		}
@@ -123,7 +116,7 @@ func Sync(ctx context.Context, d *db.DB, root string, opts Options) (Stats, erro
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		// 最後一份讀完後才逾時：剩下的批次仍用獨立的短期 ctx 寫入，不白讀。
+		// 逾時：已讀完的批次改用獨立的短期 ctx 寫入，不白讀。
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
 		defer cancel()
 		return st, errors.Join(err, flush(fctx))
@@ -131,80 +124,39 @@ func Sync(ctx context.Context, d *db.DB, root string, opts Options) (Stats, erro
 	if err := flush(ctx); err != nil {
 		return st, err
 	}
+	defer func() { st.Elapsed = time.Since(start) }()
 	if !complete {
-		st.Elapsed = time.Since(start)
 		return st, nil
 	}
-	var gone []string
-	for p := range known {
-		if !seen[p] {
-			gone = append(gone, p)
-		}
-	}
 	if len(gone) > 0 {
-		if err := d.ApplyObNotes(ctx, nil, gone); err != nil {
+		if err := d.ApplyObNotes(ctx, nil, slices.Collect(maps.Keys(gone))); err != nil {
 			return st, err
 		}
 		st.Deleted = len(gone)
 	}
 	if opts.Full {
-		if err := d.RebuildObNotesFTS(ctx); err != nil {
-			return st, err
-		}
+		return st, d.RebuildObNotesFTS(ctx)
 	}
-	st.Elapsed = time.Since(start)
 	return st, nil
 }
 
-// walk 走訪 vault 內要索引內文的 .md：目錄略過規則同 obnote.Walk，另略過 index、log 與排除資料夾。
-// complete 為 false 表示途中有目錄或檔案讀不到，呼叫端不可據此判斷檔案已刪除。
+// fileInfo 走訪到的筆記檔案狀態。
+type fileInfo struct {
+	rel   string
+	state db.ObNoteState
+}
+
+// walk 走訪 vault 內要索引內文的 .md：規則同 obnote.EachNote，另略過 index、log。
 func walk(ctx context.Context, root string, exclude []string) (out []fileInfo, complete bool, err error) {
-	complete = true
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	complete, err = obnote.EachNote(ctx, root, exclude, func(rel string, d fs.DirEntry) bool {
+		if skipStems[strings.ToLower(obnote.Stem(rel))] {
+			return true
 		}
-		if err != nil {
-			if path == root {
-				return err
-			}
-			complete = false
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
+		info, err := d.Info()
+		if err == nil && info.Mode().IsRegular() {
+			out = append(out, fileInfo{rel, db.ObNoteState{Mtime: info.ModTime().UnixNano(), Size: info.Size()}})
 		}
-		if path == root {
-			return nil
-		}
-		rel, rerr := filepath.Rel(root, path)
-		if rerr != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		name := d.Name()
-		if d.IsDir() {
-			if obnote.SkipDir(name) || db.UnderPrefix(rel, exclude) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !strings.EqualFold(filepath.Ext(name), ".md") || db.UnderPrefix(rel, exclude) {
-			return nil
-		}
-		if skipStems[strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))] {
-			return nil
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			complete = false
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		out = append(out, fileInfo{rel: rel, path: path, state: db.ObNoteState{Mtime: info.ModTime().UnixNano(), Size: info.Size()}})
-		return nil
+		return err == nil
 	})
 	return out, complete, err
 }
@@ -214,25 +166,21 @@ func walk(ctx context.Context, root string, exclude []string) (out []fileInfo, c
 func parseNote(rel string, data []byte) (title, body string) {
 	text := strings.ToValidUTF8(string(data), "")
 	text = strings.TrimPrefix(text, "\uFEFF")
-	title = strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
 	fm, rest, ok := splitFrontmatter(text)
-	if ok {
-		vals := frontmatterValues(fm)
-		if t := vals["title"]; t != "" {
-			title = t
-		}
-		var head []string
-		for _, k := range []string{"title", "summary", "tags"} {
-			if v := vals[k]; v != "" {
-				head = append(head, v)
-			}
-		}
-		text = rest
-		if len(head) > 0 {
-			text = strings.Join(head, "\n") + "\n\n" + rest
+	if !ok {
+		return obnote.Stem(rel), capBytes(text, maxBodyBytes)
+	}
+	vals := frontmatterValues(fm)
+	var head []string
+	for _, k := range frontmatterKeys {
+		if v := vals[k]; v != "" {
+			head = append(head, v)
 		}
 	}
-	return title, capBytes(text, maxBodyBytes)
+	if len(head) > 0 {
+		rest = strings.Join(head, "\n") + "\n\n" + rest
+	}
+	return cmp.Or(vals["title"], obnote.Stem(rel)), capBytes(rest, maxBodyBytes)
 }
 
 // splitFrontmatter 文件以 --- 行開頭且有對應的結束 --- 行時，回傳兩者之間與之後的內容。
@@ -255,9 +203,11 @@ func splitFrontmatter(text string) (fm, rest string, ok bool) {
 	return body[:i], body[i+len("\n---\n"):], true
 }
 
-// frontmatterValues 只取 title、summary、tags 三個鍵；支援 `k: v`、`k: [a, b]` 與 `k:` 後接 `- a` 清單。
+// frontmatterKeys 會放進內文供搜尋的 frontmatter 鍵。
+var frontmatterKeys = []string{"title", "summary", "tags"}
+
+// frontmatterValues 只取 frontmatterKeys 的值；支援 `k: v`、`k: [a, b]` 與 `k:` 後接 `- a` 清單。
 func frontmatterValues(fm string) map[string]string {
-	want := map[string]bool{"title": true, "summary": true, "tags": true}
 	out := make(map[string]string)
 	var cur string
 	var list []string
@@ -278,7 +228,7 @@ func frontmatterValues(fm string) map[string]string {
 		}
 		k, v, found := strings.Cut(line, ":")
 		k = strings.TrimSpace(k)
-		if !found || !want[k] || line[0] == ' ' {
+		if !found || !slices.Contains(frontmatterKeys, k) || line[0] == ' ' {
 			continue
 		}
 		v = strings.TrimSpace(v)
@@ -314,9 +264,8 @@ func capBytes(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	cut := n
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
-	return s[:cut]
+	return s[:n]
 }

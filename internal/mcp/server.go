@@ -1,10 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -32,13 +32,21 @@ func NewServer(d db.Store) *Server {
 	return &Server{db: d}
 }
 
-func textResult(v any) *gomcp.CallToolResult {
-	data, _ := json.Marshal(v)
-	return gomcp.NewToolResultText(string(data))
+// result 把 store 的回傳值包成 MCP 回覆：錯誤變成 tool error，字串原樣回傳，其餘轉成 JSON。
+func result(v any, err error) (*gomcp.CallToolResult, error) {
+	if err != nil {
+		return gomcp.NewToolResultError(err.Error()), nil
+	}
+	text, ok := v.(string)
+	if !ok {
+		data, _ := json.Marshal(v)
+		text = string(data)
+	}
+	return gomcp.NewToolResultText(text), nil
 }
 
-func errResult(err error) *gomcp.CallToolResult {
-	return gomcp.NewToolResultError(err.Error())
+func failure(format string, args ...any) (*gomcp.CallToolResult, error) {
+	return result(nil, fmt.Errorf(format, args...))
 }
 
 // parseSupersedes 嚴格解析 supersedes 參數：接受整數陣列或單一整數（數字須為整數，
@@ -47,63 +55,40 @@ func parseSupersedes(raw any) ([]int64, error) {
 	if raw == nil {
 		return nil, nil
 	}
-	var items []any
-	switch v := raw.(type) {
-	case []any:
-		items = v
-	case []int:
-		for _, n := range v {
-			items = append(items, n)
-		}
-	case []int64:
-		for _, n := range v {
-			items = append(items, n)
-		}
-	default:
-		items = []any{raw}
+	// 轉成 JSON 再讀回，讓各種數字型別都變成 json.Number。
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid supersedes: %w", err)
 	}
-	ids := make([]int64, 0, len(items))
-	for _, item := range items {
-		id, err := parseSupersedeID(item)
-		if err != nil {
-			return nil, err
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("invalid supersedes: %w", err)
+	}
+	items, ok := v.([]any)
+	if !ok {
+		items = []any{v}
+	}
+	ids := make([]int64, len(items))
+	for i, item := range items {
+		var num, shown string
+		switch n := item.(type) {
+		case json.Number:
+			num, shown = n.String(), n.String()
+		case string:
+			num, shown = strings.TrimSpace(n), strconv.Quote(n)
+		default:
+			return nil, fmt.Errorf("invalid supersedes: expected an array of integer ids, got %T", item)
 		}
-		ids = append(ids, id)
+		if ids[i], err = strconv.ParseInt(num, 10, 64); err != nil {
+			return nil, fmt.Errorf("invalid supersedes id %s: must be an integer", shown)
+		}
+		if ids[i] <= 0 {
+			return nil, fmt.Errorf("invalid supersedes id %d: must be positive", ids[i])
+		}
 	}
 	return ids, nil
-}
-
-func parseSupersedeID(item any) (int64, error) {
-	var id int64
-	switch n := item.(type) {
-	case float64:
-		if n != math.Trunc(n) || math.IsInf(n, 0) || math.Abs(n) > 1<<53 {
-			return 0, fmt.Errorf("invalid supersedes id %v: must be an integer", n)
-		}
-		id = int64(n)
-	case int:
-		id = int64(n)
-	case int64:
-		id = n
-	case json.Number:
-		v, err := n.Int64()
-		if err != nil {
-			return 0, fmt.Errorf("invalid supersedes id %q: must be an integer", n.String())
-		}
-		id = v
-	case string:
-		v, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("invalid supersedes id %q: must be an integer", n)
-		}
-		id = v
-	default:
-		return 0, fmt.Errorf("invalid supersedes: expected an array of integer ids, got %T", item)
-	}
-	if id <= 0 {
-		return 0, fmt.Errorf("invalid supersedes id %d: must be positive", id)
-	}
-	return id, nil
 }
 
 // handleStore 處理 memory_store tool 呼叫。
@@ -114,17 +99,16 @@ func (s *Server) handleStore(_ context.Context, req gomcp.CallToolRequest) (*gom
 		Tags:    req.GetString("tags", ""),
 		Project: req.GetString("project", ""),
 	}
-	supersedes, err := parseSupersedes(req.GetArguments()["supersedes"])
-	if err != nil {
-		return errResult(err), nil
+	var err error
+	if mem.Supersedes, err = parseSupersedes(req.GetArguments()["supersedes"]); err != nil {
+		return result(nil, err)
 	}
-	mem.Supersedes = supersedes
 	if err := db.CheckProject(mem.Type, mem.Project); err != nil {
-		return errResult(err), nil
+		return result(nil, err)
 	}
 	id, err := s.db.Store(mem)
 	if err != nil {
-		return errResult(err), nil
+		return result(nil, err)
 	}
 	out := map[string]any{"id": id}
 	if len(mem.Supersedes) > 0 {
@@ -137,80 +121,68 @@ func (s *Server) handleStore(_ context.Context, req gomcp.CallToolRequest) (*gom
 	if m, err := s.db.Get(id); err == nil {
 		out["created"] = m.Created.Format("2006-01-02T15:04:05")
 	}
-	return textResult(out), nil
+	return result(out, nil)
 }
 
 // handleSearch 處理 memory_search tool 呼叫，compact（預設）只回索引行。
 func (s *Server) handleSearch(_ context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
-	limit := req.GetInt("limit", 5)
-	if limit <= 0 {
-		limit = 5
-	}
 	results, err := s.db.Search(db.SearchOptions{
 		Query: req.GetString("query", ""),
 		Type:  req.GetString("type", ""),
-		Limit: limit,
+		Limit: req.GetInt("limit", 0),
 		Since: req.GetString("since", ""),
 		Until: req.GetString("until", ""),
 	})
-	if err != nil {
-		return errResult(err), nil
-	}
-	if !req.GetBool("compact", true) {
-		return textResult(results), nil
+	if err != nil || !req.GetBool("compact", true) {
+		return result(results, err)
 	}
 	if len(results) == 0 {
-		return gomcp.NewToolResultText("No results."), nil
+		return result("No results.", nil)
 	}
 	lines := make([]string, len(results))
 	for i, r := range results {
 		lines[i] = db.CompactLine(r.Memory, searchSnippetRunes, true)
 	}
-	return gomcp.NewToolResultText(strings.Join(lines, "\n")), nil
+	return result(strings.Join(lines, "\n"), nil)
 }
 
 // handleGet 依 ID 取回全文，找不到的標示 not found。
 func (s *Server) handleGet(_ context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
 	ids, err := db.ParseIDs(req.GetString("ids", ""))
 	if err != nil {
-		return errResult(err), nil
+		return result(nil, err)
 	}
 	if len(ids) == 0 {
-		return errResult(fmt.Errorf("ids is required")), nil
+		return failure("ids is required")
 	}
 	if len(ids) > getMaxIDs {
-		return errResult(fmt.Errorf("too many ids: %d (max %d)", len(ids), getMaxIDs)), nil
+		return failure("too many ids: %d (max %d)", len(ids), getMaxIDs)
 	}
 	found, err := s.db.GetMany(ids)
 	if err != nil {
-		return errResult(err), nil
+		return result(nil, err)
 	}
-	byID := make(map[int64]db.Memory, len(found))
+	byID := make(map[int64]string, len(found))
 	for _, m := range found {
-		byID[m.ID] = m
+		byID[m.ID] = db.FormatFull(m)
 	}
 	parts := make([]string, len(ids))
 	for i, id := range ids {
-		if m, ok := byID[id]; ok {
-			parts[i] = db.FormatFull(m)
-		} else {
+		if parts[i] = byID[id]; parts[i] == "" {
 			parts[i] = fmt.Sprintf("#%d not found", id)
 		}
 	}
-	return gomcp.NewToolResultText(strings.Join(parts, "\n\n")), nil
+	return result(strings.Join(parts, "\n\n"), nil)
 }
 
 // handleTimeline 回傳同 project 前後記憶的索引，中心那筆以「→」標示。
 func (s *Server) handleTimeline(_ context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
 	id := int64(req.GetFloat("id", 0))
 	if id <= 0 {
-		return errResult(fmt.Errorf("id is required")), nil
+		return failure("id is required")
 	}
 	memories, err := s.db.Timeline(id, req.GetInt("before", 3), req.GetInt("after", 3))
-	if err != nil {
-		return errResult(err), nil
-	}
-	return gomcp.NewToolResultText(strings.Join(db.TimelineLines(memories, id, searchSnippetRunes), "\n")), nil
+	return result(strings.Join(db.TimelineLines(memories, id, searchSnippetRunes), "\n"), err)
 }
 
 // handleList 處理 memory_list tool 呼叫。
@@ -219,45 +191,28 @@ func (s *Server) handleList(_ context.Context, req gomcp.CallToolRequest) (*gomc
 	if limit <= 0 {
 		limit = 10
 	}
-	memories, err := s.db.List(db.ListOptions{
-		Type:  req.GetString("type", ""),
-		Limit: limit,
-		Since: req.GetString("since", ""),
-	})
-	if err != nil {
-		return errResult(err), nil
-	}
-	return textResult(memories), nil
+	return result(s.db.List(db.ListOptions{
+		Type: req.GetString("type", ""), Limit: limit, Since: req.GetString("since", ""),
+	}))
 }
 
 // handleDelete 處理 memory_delete tool 呼叫。
 func (s *Server) handleDelete(_ context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
 	id := int64(req.GetFloat("id", 0))
 	if id <= 0 {
-		return errResult(fmt.Errorf("id is required")), nil
+		return failure("id is required")
 	}
-	if err := s.db.Delete(id); err != nil {
-		return errResult(err), nil
-	}
-	return textResult(map[string]any{"deleted": true}), nil
+	return result(map[string]any{"deleted": true}, s.db.Delete(id))
 }
 
 // handleContext 產生 bounded 記憶摘要。
 func (s *Server) handleContext(_ context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
-	limit := req.GetInt("limit", 20)
-	if limit <= 0 {
-		limit = 20
-	}
-	summary, err := s.db.Context(db.ContextOptions{
+	return result(s.db.Context(db.ContextOptions{
 		Type:    req.GetString("type", ""),
 		Project: req.GetString("project", ""),
-		Limit:   limit,
+		Limit:   req.GetInt("limit", 0),
 		Full:    req.GetBool("full", false),
-	})
-	if err != nil {
-		return errResult(err), nil
-	}
-	return gomcp.NewToolResultText(summary), nil
+	}))
 }
 
 // obSearcher 只有本機 DB 支援的筆記內文搜尋（--remote 轉發時不支援）。
@@ -269,31 +224,24 @@ type obSearcher interface {
 func (s *Server) handleObSearch(ctx context.Context, req gomcp.CallToolRequest) (*gomcp.CallToolResult, error) {
 	query := strings.TrimSpace(req.GetString("query", ""))
 	if query == "" {
-		return errResult(fmt.Errorf("query is required")), nil
+		return failure("query is required")
 	}
 	searcher, ok := s.db.(obSearcher)
 	if !ok {
-		return errResult(fmt.Errorf("ob_search requires a local database")), nil
+		return failure("ob_search requires a local database")
 	}
 	_, display, ok := obnote.Root()
 	if !ok {
-		return errResult(fmt.Errorf("obsidian vault not found (set MEMORY_MCP_OB)")), nil
+		return failure("obsidian vault not found (set MEMORY_MCP_OB)")
 	}
-	limit := req.GetInt("limit", 5)
-	if limit <= 0 {
-		limit = 5
-	}
-	hits, err := searcher.ObSearch(ctx, query, limit, obindex.ExcludeFromEnv())
-	if err != nil {
-		return errResult(err), nil
-	}
-	if len(hits) == 0 {
-		return gomcp.NewToolResultText("No results."), nil
+	hits, err := searcher.ObSearch(ctx, query, req.GetInt("limit", 0), obindex.ExcludeFromEnv())
+	if err == nil && len(hits) == 0 {
+		return result("No results.", nil)
 	}
 	for i := range hits {
 		hits[i].Path = display + "/" + hits[i].Path
 	}
-	return gomcp.NewToolResultText(strings.TrimSuffix(db.FormatObHits(hits), "\n")), nil
+	return result(strings.TrimSuffix(db.FormatObHits(hits), "\n"), err)
 }
 
 // MCPServer 建立並回傳已註冊 tools 的 MCP server 實例。

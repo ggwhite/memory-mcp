@@ -35,6 +35,12 @@ func store(t *testing.T, d *db.DB, project, typ, content string) int64 {
 	return id
 }
 
+// TrigramSimilarity 兩段文字的字元 trigram Jaccard 相似度，走與 cluster 相同的切分。
+func TrigramSimilarity(a, b string) float64 {
+	f := featuresOf([]db.Candidate{{Memory: db.Memory{Content: a}}, {Memory: db.Memory{Content: b}}})
+	return jaccard(f[0].grams, f[1].grams)
+}
+
 func TestTrigramSimilarity(t *testing.T) {
 	cases := []struct {
 		a, b     string
@@ -218,7 +224,7 @@ func TestApplyAndRefine(t *testing.T) {
 	d := testDB(t)
 	seedDup(t, d)
 	res, _ := Propose(context.Background(), d, Options{Project: "p"})
-	ids, err := Apply(d, res.Proposals)
+	ids, err := d.SaveObservations(res.Proposals)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +244,7 @@ func TestApplyAndRefine(t *testing.T) {
 	if len(res.Proposals) != 1 || res.Proposals[0].ID != 1 {
 		t.Fatalf("refine proposals = %+v, want update of o1", res.Proposals)
 	}
-	if _, err := Apply(d, res.Proposals); err != nil {
+	if _, err := d.SaveObservations(res.Proposals); err != nil {
 		t.Fatal(err)
 	}
 	obs, _ := d.ListObservations(db.ObservationFilter{Project: "p"})
@@ -268,7 +274,7 @@ func TestProposeSkipsRejectedEvidence(t *testing.T) {
 	d := testDB(t)
 	seedDup(t, d)
 	res, _ := Propose(context.Background(), d, Options{Project: "p"})
-	Apply(d, res.Proposals)
+	d.SaveObservations(res.Proposals)
 	if err := d.DeactivateObservation(1); err != nil {
 		t.Fatal(err)
 	}

@@ -41,11 +41,6 @@ func TestMentalModelCRUD(t *testing.T) {
 		t.Errorf("saved = %+v", got[0])
 	}
 
-	projects, err := d.MentalModelProjects()
-	if err != nil || strings.Join(projects, ",") != "p,q" {
-		t.Errorf("projects = %v, %v", projects, err)
-	}
-
 	if err := d.DeleteMentalModel(id); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +64,7 @@ func TestMaxMemoryIDAndRecentMemories(t *testing.T) {
 	if n, _ := d.MaxMemoryID("p"); n != 3 {
 		t.Errorf("max = %d, want 3", n)
 	}
-	ms, err := d.RecentMemories("p", "summary", 5)
+	ms, err := d.RecentMemories("p", 5, "summary")
 	if err != nil {
 		t.Fatal(err)
 	}

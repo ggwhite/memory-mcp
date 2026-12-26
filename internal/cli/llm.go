@@ -40,54 +40,41 @@ func resolveLLM(d *db.DB) (llm.Client, error) {
 }
 
 func init() {
-	llmCmd.AddCommand(llmStatusCmd)
+	llmCmd := &cobra.Command{Use: "llm", Short: "Inspect the optional LLM provider configuration"}
+	llmCmd.AddCommand(command("status", "Show the resolved LLM provider, models and today's call budget (never prints the API key)", nil, llmStatus))
 	rootCmd.AddCommand(llmCmd)
 }
 
-var llmCmd = &cobra.Command{
-	Use:   "llm",
-	Short: "Inspect the optional LLM provider configuration",
-}
-
-var llmStatusCmd = &cobra.Command{
-	Use:   "status",
-	Short: "Show the resolved LLM provider, models and today's call budget (never prints the API key)",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if remoteFlag != "" || os.Getenv("MEMORY_MCP_REMOTE") != "" {
-			return fmt.Errorf("llm status only supports local DB, not --remote")
-		}
-		out := cmd.OutOrStdout()
-		c, err := llm.FromEnv(os.Getenv, llmLookPath)
-		if err != nil {
-			fmt.Fprintf(out, "disabled: %v\n", err)
-			return nil
-		}
-		if c == nil {
-			fmt.Fprintf(out, "disabled: %s\n", llm.DisabledReason(os.Getenv))
-			return nil
-		}
-		fmt.Fprintf(out, "provider: %s\n", c.Name())
-		fmt.Fprintf(out, "cheap: %s\n", llm.ModelFor(c, llm.TierCheap))
-		fmt.Fprintf(out, "synth: %s\n", llm.ModelFor(c, llm.TierSynth))
-
-		limit, err := llm.DailyLimit(os.Getenv)
-		if err != nil {
-			return err
-		}
-		if limit == 0 {
-			fmt.Fprintln(out, "budget: unlimited")
-			return nil
-		}
-		d, err := openDB()
-		if err != nil {
-			return err
-		}
-		defer d.Close()
-		used, err := d.LLMUsage().Calls(time.Now().Format("2006-01-02"))
+func llmStatus(cmd *cobra.Command, args []string) error {
+	if err := refuseRemote("llm status"); err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	c, err := llm.FromEnv(os.Getenv, llmLookPath)
+	if err != nil {
+		fmt.Fprintf(out, "disabled: %v\n", err)
+		return nil
+	}
+	if c == nil {
+		fmt.Fprintf(out, "disabled: %s\n", llm.DisabledReason(os.Getenv))
+		return nil
+	}
+	fmt.Fprintf(out, "provider: %s\ncheap: %s\nsynth: %s\n", c.Name(),
+		llm.ModelFor(c, llm.TierCheap), llm.ModelFor(c, llm.TierSynth))
+	limit, err := llm.DailyLimit(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if limit == 0 {
+		fmt.Fprintln(out, "budget: unlimited")
+		return nil
+	}
+	return withDB(func(d *db.DB) error {
+		used, err := d.LLMUsage().Calls(time.Now().Format(time.DateOnly))
 		if err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "budget: %d/%d calls today\n", used, limit)
 		return nil
-	},
+	})
 }

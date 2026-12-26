@@ -1,12 +1,13 @@
 package db
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -44,66 +45,37 @@ type Candidate struct {
 
 // EvidenceHash 回傳證據 id 集合的雜湊，與順序、重複無關；用來判斷整併結果是否有變。
 func EvidenceHash(ids []int64) string {
-	sorted := sortedUniqueIDs(ids)
-	parts := make([]string, len(sorted))
-	for i, id := range sorted {
-		parts[i] = strconv.FormatInt(id, 10)
-	}
-	sum := sha256.Sum256([]byte(strings.Join(parts, ",")))
+	joined := strings.Trim(strings.ReplaceAll(fmt.Sprint(SortedIDs(ids)), " ", ","), "[]")
+	sum := sha256.Sum256([]byte(joined))
 	return hex.EncodeToString(sum[:])
 }
 
-func sortedUniqueIDs(ids []int64) []int64 {
-	out := slices.Clone(ids)
+// SortedIDs 合併各組 id，由小到大排序並去重。
+func SortedIDs(groups ...[]int64) []int64 {
+	out := slices.Concat(groups...)
 	slices.Sort(out)
 	return slices.Compact(out)
 }
 
-const selectObservationCols = `SELECT id, project, type, content, evidence, evidence_hash, proof_count, source, active, created, updated FROM observations`
-
-func (d *DB) queryObservations(query string, args ...any) ([]Observation, error) {
-	rows, err := d.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Observation
-	for rows.Next() {
-		var o Observation
-		var evidence, created, updated string
-		if err := rows.Scan(&o.ID, &o.Project, &o.Type, &o.Content, &evidence, &o.EvidenceHash, &o.ProofCount, &o.Source, &o.Active, &created, &updated); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(evidence), &o.Evidence); err != nil {
-			return nil, fmt.Errorf("observation o%d evidence: %w", o.ID, err)
-		}
-		o.Created, _ = time.Parse(timeLayout, created)
-		o.Updated, _ = time.Parse(timeLayout, updated)
-		out = append(out, o)
-	}
-	return out, rows.Err()
+// queryObservations 以 clause（WHERE／ORDER BY／LIMIT）查詢 observations。
+func (d *DB) queryObservations(clause string, args ...any) ([]Observation, error) {
+	return collect(context.Background(), d, func(rows *sql.Rows, o *Observation) error {
+		return rows.Scan(&o.ID, &o.Project, &o.Type, &o.Content, idList{&o.Evidence}, &o.EvidenceHash,
+			&o.ProofCount, &o.Source, &o.Active, stamp{&o.Created}, stamp{&o.Updated})
+	}, `SELECT id, project, type, content, evidence, evidence_hash, proof_count, source, active, created, updated FROM observations`+clause, args...)
 }
 
 // ListObservations 依條件列出 observations，依 project、id 排序；預設只列 active。
-func (d *DB) ListObservations(f ObservationFilter) ([]Observation, error) {
-	var where []string
-	var args []any
-	if !f.AllProjects {
-		where = append(where, "project = ?")
-		args = append(args, f.Project)
+func (d *DB) ListObservations(o ObservationFilter) ([]Observation, error) {
+	var f filter
+	if !o.AllProjects {
+		f.add("project = ?", o.Project)
 	}
-	if f.Type != "" {
-		where = append(where, "type = ?")
-		args = append(args, f.Type)
+	f.addIf("type = ?", o.Type)
+	if !o.IncludeInactive {
+		f.add("active = 1")
 	}
-	if !f.IncludeInactive {
-		where = append(where, "active = 1")
-	}
-	query := selectObservationCols
-	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
-	}
-	out, err := d.queryObservations(query+" ORDER BY project, id", args...)
+	out, err := d.queryObservations(f.where()+" ORDER BY project, id", f.args...)
 	if err != nil {
 		return nil, fmt.Errorf("list observations: %w", err)
 	}
@@ -119,44 +91,30 @@ func (d *DB) SaveObservations(obs []Observation) ([]int64, error) {
 		return nil, fmt.Errorf("save observations begin: %w", err)
 	}
 	defer tx.Rollback()
-
 	ids := make([]int64, len(obs))
 	for i, o := range obs {
 		content, _ := Sanitize(o.Content)
 		if content == "" {
 			return nil, ErrEmptyAfterSanitize
 		}
-		evidence := sortedUniqueIDs(o.Evidence)
-		data, err := json.Marshal(evidence)
-		if err != nil {
-			return nil, fmt.Errorf("save observations: %w", err)
-		}
+		evidence := SortedIDs(o.Evidence)
+		data, _ := json.Marshal(evidence)
+		args := []any{content, string(data), EvidenceHash(evidence), len(evidence), o.Source}
+		op, query := "insert observation",
+			`INSERT INTO observations (content, evidence, evidence_hash, proof_count, source, project, type) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`
 		if o.ID == 0 {
-			res, err := tx.Exec(
-				`INSERT INTO observations (project, type, content, evidence, evidence_hash, proof_count, source) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				o.Project, o.Type, content, string(data), EvidenceHash(evidence), len(evidence), o.Source,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("insert observation: %w", err)
-			}
-			if ids[i], err = res.LastInsertId(); err != nil {
-				return nil, fmt.Errorf("insert observation: %w", err)
-			}
-			continue
+			args = append(args, o.Project, o.Type)
+		} else {
+			args = append(args, o.ID)
+			op, query = fmt.Sprintf("update observation o%d", o.ID),
+				`UPDATE observations SET content = ?, evidence = ?, evidence_hash = ?, proof_count = ?, source = ?, updated = `+nowSQL+`
+				 WHERE id = ? AND active = 1 RETURNING id`
 		}
-		res, err := tx.Exec(
-			`UPDATE observations SET content = ?, evidence = ?, evidence_hash = ?, proof_count = ?, source = ?,
-			     updated = strftime('%Y-%m-%dT%H:%M:%S','now')
-			 WHERE id = ? AND active = 1`,
-			content, string(data), EvidenceHash(evidence), len(evidence), o.Source, o.ID,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("update observation o%d: %w", o.ID, err)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		if err := tx.QueryRow(query, args...).Scan(&ids[i]); err == sql.ErrNoRows {
 			return nil, fmt.Errorf("update observation: o%d not found or inactive", o.ID)
+		} else if err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
 		}
-		ids[i] = o.ID
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("save observations commit: %w", err)
@@ -166,69 +124,26 @@ func (d *DB) SaveObservations(obs []Observation) ([]int64, error) {
 
 // DeactivateObservation 停用一筆 active observation（active = 0），其證據記憶重新出現在 context。
 func (d *DB) DeactivateObservation(id int64) error {
-	res, err := d.db.Exec(
-		`UPDATE observations SET active = 0, updated = strftime('%Y-%m-%dT%H:%M:%S','now') WHERE id = ? AND active = 1`, id)
-	if err != nil {
-		return fmt.Errorf("deactivate observation: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("deactivate observation: o%d not found or already inactive", id)
-	}
-	return nil
+	return d.execOne("deactivate observation", fmt.Sprintf("o%d not found or already inactive", id),
+		`UPDATE observations SET active = 0, updated = `+nowSQL+` WHERE id = ? AND active = 1`, id)
 }
 
 // ConsolidationCandidates 列出 (project, type) 的所有記憶與其已儲存向量，依 created、id 由舊到新。
 func (d *DB) ConsolidationCandidates(project, typ string) ([]Candidate, error) {
-	rows, err := d.db.Query(
-		`SELECT m.id, m.type, m.content, m.tags, m.project, m.created, m.updated, m.source, e.vector, e.model
-		 FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id
-		 WHERE m.project = ? AND m.type = ? ORDER BY m.created, m.id`, project, typ)
-	if err != nil {
-		return nil, fmt.Errorf("consolidation candidates: %w", err)
-	}
-	defer rows.Close()
-	var out []Candidate
-	for rows.Next() {
-		var c Candidate
-		var created, updated string
+	out, err := collect(context.Background(), d, func(rows *sql.Rows, c *Candidate) error {
 		var vector []byte
-		var model *string
-		if err := rows.Scan(&c.ID, &c.Type, &c.Content, &c.Tags, &c.Project, &created, &updated, &c.Source, &vector, &model); err != nil {
-			return nil, fmt.Errorf("consolidation candidates scan: %w", err)
+		if err := scanMemoryAnd(rows, &c.Memory, &vector, &c.Model); err != nil {
+			return err
 		}
-		c.Created, _ = time.Parse(timeLayout, created)
-		c.Updated, _ = time.Parse(timeLayout, updated)
 		if vector != nil {
 			c.Vector = decodeVector(vector)
 		}
-		if model != nil {
-			c.Model = *model
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// MemoryProjects 列出有 typ 類型記憶的所有 project（含空字串），依名稱排序。
-func (d *DB) MemoryProjects(typ string) ([]string, error) {
-	rows, err := d.db.Query(`SELECT DISTINCT project FROM memories WHERE type = ? ORDER BY project`, typ)
+		return nil
+	}, `SELECT `+memoryCols+`, e.vector, COALESCE(e.model, '')
+		FROM memories m LEFT JOIN memory_embeddings e ON e.memory_id = m.id
+		WHERE m.project = ? AND m.type = ? ORDER BY m.created, m.id`, project, typ)
 	if err != nil {
-		return nil, fmt.Errorf("memory projects: %w", err)
+		return nil, fmt.Errorf("consolidation candidates: %w", err)
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, fmt.Errorf("memory projects scan: %w", err)
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
-// contextObservations 取得 project 的 active observations 供 context 使用，證據多的優先。
-func (d *DB) contextObservations(project string, limit int) ([]Observation, error) {
-	return d.queryObservations(selectObservationCols+
-		` WHERE project = ? AND active = 1 ORDER BY proof_count DESC, id DESC LIMIT ?`, project, limit)
+	return out, nil
 }

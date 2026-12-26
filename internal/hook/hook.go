@@ -13,6 +13,11 @@ import (
 // SummarizingEnv 自動 summary 呼叫 claude -p 時設定，讓 hook 跳過避免遞迴。
 const SummarizingEnv = "MEMORY_MCP_SUMMARIZING"
 
+// Summarizing 目前是否在自動 summary 開的子 session 裡，所有 hook 都該跳過。
+func Summarizing() bool {
+	return os.Getenv(SummarizingEnv) == "1"
+}
+
 // Input Claude Code hook 傳入的欄位（只取用到的）。
 type Input struct {
 	SessionID      string `json:"session_id"`
@@ -44,10 +49,6 @@ func ReadStdin() Input {
 
 // ProjectsEnv 覆寫路徑前綴對照設定檔位置。
 const ProjectsEnv = "MEMORY_MCP_PROJECTS"
-
-type projectsConfig struct {
-	Prefixes map[string]string `json:"prefixes"`
-}
 
 // Project 推算 project：先以設定檔的路徑前綴做最長比對，沒命中時 $HOME 回 home，
 // 其餘用工作目錄 basename 小寫；cwd 為空時用目前目錄。
@@ -93,7 +94,9 @@ func loadPrefixes(home string) map[string]string {
 	if err != nil {
 		return nil
 	}
-	var cfg projectsConfig
+	var cfg struct {
+		Prefixes map[string]string `json:"prefixes"`
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "memory-mcp: ignore invalid %s: %v\n", path, err)
 		return nil
@@ -101,12 +104,17 @@ func loadPrefixes(home string) map[string]string {
 	return cfg.Prefixes
 }
 
+// ExpandHome 把開頭的 ~ 換成 home；home 為空時原樣回傳。
+func ExpandHome(p, home string) string {
+	if home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
+		return filepath.Join(home, p[1:])
+	}
+	return p
+}
+
 // resolvePath 展開 ~、Clean，並解 symlink（失敗就用 Clean 後的值）。
 func resolvePath(p, home string) string {
-	if home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
-		p = filepath.Join(home, p[1:])
-	}
-	p = filepath.Clean(p)
+	p = filepath.Clean(ExpandHome(p, home))
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r
 	}
@@ -115,11 +123,28 @@ func resolvePath(p, home string) string {
 
 // hasPathPrefix 以路徑元件為邊界判斷 p 是否在 prefix 之下（含相等）。
 func hasPathPrefix(p, prefix string) bool {
-	if p == prefix {
-		return true
+	return p == prefix || strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/")
+}
+
+// WriteFile 先寫同目錄的暫存檔再 rename 成 path，讓其他 process 不會讀到寫一半的內容。
+func WriteFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
-	if prefix == string(filepath.Separator) {
-		return strings.HasPrefix(p, prefix)
+	tmp, err := os.CreateTemp(dir, ".write-*.tmp")
+	if err != nil {
+		return err
 	}
-	return strings.HasPrefix(p, prefix+string(filepath.Separator))
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }

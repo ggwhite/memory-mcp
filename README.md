@@ -584,6 +584,8 @@ make test    # go test ./...
 make lint    # go vet ./...
 ```
 
+To compare the speed of two builds, run `python3 scripts/bench.py before=/path/to/old after=/path/to/new`. It times the hooks, CLI and MCP tools on synthetic data in a temporary home, and fails if the two builds print different output. `--db` and `--vault` take copies of real data.
+
 The clips are recorded with [VHS](https://github.com/charmbracelet/vhs) against throwaway databases in `/tmp` and converted to animated WebP: `assets/render.sh` renders every `assets/*.tape`, `assets/render.sh demo-recall` just one (needs `vhs`, `ffmpeg` and `img2webp` from libwebp).
 
 ## Acknowledgements
