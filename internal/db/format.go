@@ -38,13 +38,14 @@ func ObservationLine(o Observation, n int) string {
 		extra = fmt.Sprintf(" …+%d", len(ev)-maxEvidenceRefs)
 		ev = ev[:maxEvidenceRefs]
 	}
-	return fmt.Sprintf("- o%d ×%d %s (ev: %s%s)", o.ID, o.ProofCount, Snippet(o.Content, n), idRefs(ev), extra)
+	return fmt.Sprintf("- o%d ×%d %s (ev: %s%s)", o.ID, o.ProofCount, Snippet(o.Content, n), IDRefs(ev), extra)
 }
 
 // maxEvidenceRefs ObservationLine 最多列出的證據 id 數。
 const maxEvidenceRefs = 8
 
-func idRefs(ids []int64) string {
+// IDRefs 把 id 列成「#1 #2」。
+func IDRefs(ids []int64) string {
 	refs := make([]string, len(ids))
 	for i, id := range ids {
 		refs[i] = fmt.Sprintf("#%d", id)
