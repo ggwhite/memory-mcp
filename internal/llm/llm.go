@@ -107,23 +107,19 @@ func CompleteJSON(ctx context.Context, c Client, req Request, out any) error {
 	} else {
 		req.System += "\n\n" + jsonOnlyInstruction
 	}
-	text, err := c.Complete(ctx, req)
-	if err != nil {
-		return err
+	for retried := false; ; retried = true {
+		text, err := c.Complete(ctx, req)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal([]byte(stripFences(text)), out); err == nil {
+			return nil
+		}
+		if retried {
+			return fmt.Errorf("llm: invalid JSON after retry: %w", err)
+		}
+		req.Prompt = fmt.Sprintf("%s\n\n上一次的輸出不是合法 JSON（%v），請只輸出合法 JSON。", req.Prompt, err)
 	}
-	perr := json.Unmarshal([]byte(stripFences(text)), out)
-	if perr == nil {
-		return nil
-	}
-	req.Prompt = fmt.Sprintf("%s\n\n上一次的輸出不是合法 JSON（%v），請只輸出合法 JSON。", req.Prompt, perr)
-	text, err = c.Complete(ctx, req)
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal([]byte(stripFences(text)), out); err != nil {
-		return fmt.Errorf("llm: invalid JSON after retry: %w", err)
-	}
-	return nil
 }
 
 // stripFences 去掉模型常加的 ```json ... ``` 圍欄與前後空白。
@@ -140,6 +136,14 @@ func stripFences(s string) string {
 	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "```"))
 }
 
+// DataClose 關閉 prompt 中 <memories> 資料區塊的標籤。
+const DataClose = "</memories>"
+
+// EscapeData 改寫記憶內容中的 </memories>，避免資料提早關閉區塊。
+func EscapeData(s string) string {
+	return strings.ReplaceAll(s, DataClose, "</ memories>")
+}
+
 // FuncClient 把函式包成 Client，給測試與簡單的 adapter 用；Name 回傳 ID。
 type FuncClient struct {
 	ID string
@@ -153,23 +157,3 @@ func (f FuncClient) Complete(ctx context.Context, req Request) (string, error) {
 
 // Name 見 Client。
 func (f FuncClient) Name() string { return f.ID }
-
-// SetRedact 設定網路 provider（anthropic、openai）送出前套用在 System 與 Prompt 的遮蔽函式；
-// 其他 Client（例如 claude-cli）不受影響。
-func SetRedact(c Client, redact func(string) string) {
-	switch p := c.(type) {
-	case *Anthropic:
-		p.Redact = redact
-	case *OpenAI:
-		p.Redact = redact
-	}
-}
-
-func applyRedact(redact func(string) string, req Request) Request {
-	if redact == nil {
-		return req
-	}
-	req.System = redact(req.System)
-	req.Prompt = redact(req.Prompt)
-	return req
-}

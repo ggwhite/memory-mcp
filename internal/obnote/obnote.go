@@ -2,16 +2,18 @@
 package obnote
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ggwhite/memory-mcp/internal/db"
+	"github.com/ggwhite/memory-mcp/internal/hook"
 )
 
 // RootEnv 覆寫 vault 根目錄（預設 ~/ob）。
@@ -31,20 +33,20 @@ const (
 // skipDirs 走訪時整個略過的目錄名（另外 . 開頭的目錄一律略過）。
 var skipDirs = map[string]bool{"assets": true, "raw": true}
 
-// SkipDir 走訪 vault 時是否整個略過此目錄（. 開頭、assets、raw）；obindex 共用同一套規則。
-func SkipDir(name string) bool {
-	return strings.HasPrefix(name, ".") || skipDirs[name]
-}
-
 // genericStems 泛用檔名，不拿來比對。
 var genericStems = map[string]bool{
 	"index": true, "log": true, "readme": true, "agents": true, "claude": true, "summary": true, "todo": true,
 }
 
+// Stem 路徑的檔名，去掉副檔名。
+func Stem(path string) string {
+	name := filepath.Base(path)
+	return strings.TrimSuffix(name, filepath.Ext(name))
+}
+
 // GenericNote rel 的檔名是否為泛用檔名（index、readme、claude 等）；檔名比對與內文 recall 都略過這些筆記。
 func GenericNote(rel string) bool {
-	name := filepath.Base(rel)
-	return genericStems[strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))]
+	return genericStems[strings.ToLower(Stem(rel))]
 }
 
 // Entry 一份筆記：相對 vault 的路徑、檔名（不含 .md）、上層目錄名。
@@ -63,10 +65,8 @@ func Root() (root, display string, ok bool) {
 			return "", "", false
 		}
 		p, display = filepath.Join(home, "ob"), "~/ob"
-	} else if home != "" && (p == "~" || strings.HasPrefix(p, "~/")) {
-		p = filepath.Join(home, p[1:])
 	}
-	r, err := filepath.EvalSymlinks(p)
+	r, err := filepath.EvalSymlinks(hook.ExpandHome(p, home))
 	if err != nil {
 		return "", "", false
 	}
@@ -107,75 +107,67 @@ func Load(ctx context.Context, root string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 快取寫不進去只會讓下次重新走訪，不影響這次結果。
 	saveCache(cacheFile{Root: root, RootMtime: mtime, Built: time.Now().UnixNano(), Entries: entries})
 	return entries, nil
 }
 
-func saveCache(c cacheFile) {
+func saveCache(c cacheFile) error {
 	data, err := json.Marshal(c)
 	if err != nil {
-		return
+		return err
 	}
-	path := CachePath()
-	if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ob-index-*.tmp")
-	if err != nil {
-		return
-	}
-	_, werr := tmp.Write(data)
-	if cerr := tmp.Close(); werr != nil || cerr != nil {
-		os.Remove(tmp.Name())
-		return
-	}
-	if os.Rename(tmp.Name(), path) != nil {
-		os.Remove(tmp.Name())
-	}
+	return hook.WriteFile(CachePath(), data)
 }
 
 // Walk 走訪 vault 內所有 .md，略過 . 開頭目錄、assets、raw 與泛用檔名。
 func Walk(ctx context.Context, root string) ([]Entry, error) {
 	entries := []Entry{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+	_, err := EachNote(ctx, root, nil, func(rel string, _ fs.DirEntry) bool {
+		if GenericNote(rel) {
+			return true
 		}
-		if err != nil {
-			if d != nil && d.IsDir() && path != root {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != root && SkipDir(name) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !strings.EqualFold(filepath.Ext(name), ".md") {
-			return nil
-		}
-		stem := strings.TrimSuffix(name, filepath.Ext(name))
-		if genericStems[strings.ToLower(stem)] {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		dir := filepath.Base(filepath.Dir(path))
-		if filepath.Dir(rel) == "." {
+		dir := filepath.Base(filepath.Dir(rel))
+		if dir == "." {
 			dir = ""
 		}
-		entries = append(entries, Entry{Rel: filepath.ToSlash(rel), Stem: stem, Dir: dir})
-		return nil
+		entries = append(entries, Entry{Rel: rel, Stem: Stem(rel), Dir: dir})
+		return true
 	})
-	if err != nil {
+	if err != nil && ctx.Err() != nil {
 		return nil, err
 	}
 	return entries, nil
+}
+
+// EachNote 對 vault 內每個 .md 呼叫 visit，rel 為相對 root 的路徑（/ 分隔）；略過 . 開頭目錄、assets、raw
+// 與落在 exclude 前綴內的路徑。complete 為 false 表示途中有目錄讀不到或 visit 回 false（檔案讀不到），
+// 呼叫端不可據此判斷檔案已刪除。ctx 逾時或 root 讀不到時回錯誤。
+func EachNote(ctx context.Context, root string, exclude []string, visit func(rel string, d fs.DirEntry) bool) (complete bool, err error) {
+	complete = true
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if path == root {
+			return err
+		}
+		name := d.Name()
+		rel := filepath.ToSlash(strings.TrimPrefix(path[len(root):], string(filepath.Separator)))
+		switch {
+		case err != nil:
+			complete = false
+			return fs.SkipDir
+		case d.IsDir():
+			if strings.HasPrefix(name, ".") || skipDirs[name] || db.UnderPrefix(rel, exclude) {
+				return fs.SkipDir
+			}
+		case strings.EqualFold(filepath.Ext(name), ".md") && !db.UnderPrefix(rel, exclude):
+			complete = visit(rel, d) && complete
+		}
+		return nil
+	})
+	return complete, err
 }
 
 // passes 名稱是否過門檻，回傳覆蓋率。
@@ -215,15 +207,10 @@ func Match(pt db.PromptTerms, entries []Entry, exclude map[string]bool, limit in
 			hits = append(hits, scored{e, r})
 		}
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
-		}
-		return hits[i].e.Rel < hits[j].e.Rel
+	slices.SortStableFunc(hits, func(a, b scored) int {
+		return cmp.Or(cmp.Compare(b.score, a.score), strings.Compare(a.e.Rel, b.e.Rel))
 	})
-	if len(hits) > limit {
-		hits = hits[:limit]
-	}
+	hits = hits[:min(limit, len(hits))]
 	out := make([]Entry, len(hits))
 	for i, h := range hits {
 		out[i] = h.e

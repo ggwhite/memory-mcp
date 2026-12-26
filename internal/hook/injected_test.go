@@ -60,10 +60,10 @@ func TestResolveRegistered(t *testing.T) {
 func TestAddLoadInjectedNotes(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	AddInjected("s1", []int64{1})
-	if err := AddInjectedNotes("s1", []string{"~/ob/a.md", "~/ob/a.md"}); err != nil {
+	if err := AddInjected("s1", nil, "~/ob/a.md", "~/ob/a.md"); err != nil {
 		t.Fatal(err)
 	}
-	AddInjectedNotes("s1", []string{"~/ob/b.md"})
+	AddInjected("s1", nil, "~/ob/b.md")
 	notes := LoadInjectedNotes("s1")
 	if len(notes) != 2 || !notes["~/ob/a.md"] || !notes["~/ob/b.md"] {
 		t.Errorf("notes = %v", notes)

@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 )
@@ -25,30 +26,27 @@ const (
 func FromEnv(getenv func(string) string, lookPath func(string) (string, error)) (Client, error) {
 	cheap, synth := getenv(EnvModelCheap), getenv(EnvModelSynth)
 	switch p := getenv(EnvProvider); p {
-	case "":
-		path, err := lookPath("claude")
-		if err != nil {
-			return nil, nil
-		}
-		return newClaudeCLI(path, cheap, synth), nil
 	case "off":
 		return nil, nil
-	case "claude-cli":
+	case "", "claude-cli":
 		path, err := lookPath("claude")
+		if err != nil && p == "" {
+			return nil, nil
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s=claude-cli but claude not found on PATH: %w", EnvProvider, err)
 		}
-		return newClaudeCLI(path, cheap, synth), nil
+		return &ClaudeCLI{Command: path, CheapModel: cmp.Or(cheap, "haiku"), SynthModel: cmp.Or(synth, "sonnet")}, nil
 	case "anthropic":
-		key := apiKey(getenv, "ANTHROPIC_API_KEY")
+		key := cmp.Or(getenv(EnvAPIKey), getenv("ANTHROPIC_API_KEY"))
 		if key == "" {
 			return nil, fmt.Errorf("%s=anthropic requires %s or ANTHROPIC_API_KEY", EnvProvider, EnvAPIKey)
 		}
 		return &Anthropic{
-			BaseURL:    orDefault(getenv(EnvBaseURL), "https://api.anthropic.com"),
+			BaseURL:    cmp.Or(getenv(EnvBaseURL), "https://api.anthropic.com"),
 			APIKey:     key,
-			CheapModel: orDefault(cheap, "claude-haiku-5-5"),
-			SynthModel: orDefault(synth, "claude-sonnet-5-5"),
+			CheapModel: cmp.Or(cheap, "claude-haiku-5-5"),
+			SynthModel: cmp.Or(synth, "claude-sonnet-5-5"),
 		}, nil
 	case "openai":
 		if cheap == "" {
@@ -58,13 +56,13 @@ func FromEnv(getenv func(string) string, lookPath func(string) (string, error)) 
 			return nil, fmt.Errorf("%s=openai requires %s", EnvProvider, EnvModelSynth)
 		}
 		base := getenv(EnvBaseURL)
-		key := apiKey(getenv, "OPENAI_API_KEY")
+		key := cmp.Or(getenv(EnvAPIKey), getenv("OPENAI_API_KEY"))
 		// 自訂 base（例如本機 Ollama）可不帶 key；官方 API 一定要 key。
 		if base == "" && key == "" {
 			return nil, fmt.Errorf("%s=openai requires %s or OPENAI_API_KEY (or %s for a local server)", EnvProvider, EnvAPIKey, EnvBaseURL)
 		}
 		return &OpenAI{
-			BaseURL:    orDefault(base, "https://api.openai.com/v1"),
+			BaseURL:    cmp.Or(base, "https://api.openai.com/v1"),
 			APIKey:     key,
 			CheapModel: cheap,
 			SynthModel: synth,
@@ -93,23 +91,4 @@ func DisabledReason(getenv func(string) string) string {
 		return EnvProvider + "=off"
 	}
 	return EnvProvider + " unset and claude not found on PATH"
-}
-
-func newClaudeCLI(path, cheap, synth string) *ClaudeCLI {
-	return &ClaudeCLI{Command: path, CheapModel: orDefault(cheap, "haiku"), SynthModel: orDefault(synth, "sonnet")}
-}
-
-// apiKey MEMORY_MCP_LLM_API_KEY 優先，空的才退回該 provider 自己的 key 變數。
-func apiKey(getenv func(string) string, fallback string) string {
-	if k := getenv(EnvAPIKey); k != "" {
-		return k
-	}
-	return getenv(fallback)
-}
-
-func orDefault(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
 }

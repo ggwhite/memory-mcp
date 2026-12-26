@@ -172,7 +172,7 @@ func runRecallHook(stdin io.Reader, stdout, stderr io.Writer, timeout time.Durat
 		}
 		out += "\n"
 	}
-	if err := errors.Join(hook.AddInjected(q.sessionID, ids), hook.AddInjectedNotes(q.sessionID, paths)); err != nil {
+	if err := hook.AddInjected(q.sessionID, ids, paths...); err != nil {
 		logf("save state: %v", err)
 	}
 	fmt.Fprint(stdout, out)
