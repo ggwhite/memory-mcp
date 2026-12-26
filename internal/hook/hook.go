@@ -14,7 +14,9 @@ import (
 const SummarizingEnv = "MEMORY_MCP_SUMMARIZING"
 
 // Summarizing 目前是否在自動 summary 開的子 session 裡，所有 hook 都該跳過。
-func Summarizing() bool { return os.Getenv(SummarizingEnv) == "1" }
+func Summarizing() bool {
+	return os.Getenv(SummarizingEnv) == "1"
+}
 
 // Input Claude Code hook 傳入的欄位（只取用到的）。
 type Input struct {

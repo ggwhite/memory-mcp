@@ -28,7 +28,9 @@ func init() {
 	rootCmd.AddCommand(mentalCmd)
 }
 
-var mentalAddCmd = command("add --project p <question>", "Add a standing question for a project (answer is filled by mental build)", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var mentalAddCmd = command("add --project p <question>", "Add a standing question for a project (answer is filled by mental build)", cobra.ExactArgs(1), doMentalAdd)
+
+func doMentalAdd(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("mental add"); err != nil {
 		return err
 	}
@@ -44,9 +46,11 @@ var mentalAddCmd = command("add --project p <question>", "Add a standing questio
 		fmt.Fprintf(cmd.OutOrStdout(), "Added m%d (run `memory-mcp mental build --project %s` to answer it)\n", id, project)
 		return nil
 	})
-})
+}
 
-var mentalListCmd = command("list", "List mental models and their current answers", nil, func(cmd *cobra.Command, args []string) error {
+var mentalListCmd = command("list", "List mental models and their current answers", nil, doMentalList)
+
+func doMentalList(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("mental list"); err != nil {
 		return err
 	}
@@ -68,9 +72,11 @@ var mentalListCmd = command("list", "List mental models and their current answer
 			}
 		})
 	})
-})
+}
 
-var mentalRmCmd = command("rm <id>", "Delete a mental model (accepts 3 or m3)", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var mentalRmCmd = command("rm <id>", "Delete a mental model (accepts 3 or m3)", cobra.ExactArgs(1), doMentalRm)
+
+func doMentalRm(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("mental rm"); err != nil {
 		return err
 	}
@@ -85,9 +91,11 @@ var mentalRmCmd = command("rm <id>", "Delete a mental model (accepts 3 or m3)", 
 		fmt.Fprintf(cmd.OutOrStdout(), "Removed m%d\n", id)
 		return nil
 	})
-})
+}
 
-var mentalBuildCmd = command("build (--project p | --all)", "Answer mental models with the LLM (skips projects without new memories unless --force)", nil, func(cmd *cobra.Command, args []string) error {
+var mentalBuildCmd = command("build (--project p | --all)", "Answer mental models with the LLM (skips projects without new memories unless --force)", nil, doMentalBuild)
+
+func doMentalBuild(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("mental build"); err != nil {
 		return err
 	}
@@ -106,7 +114,9 @@ var mentalBuildCmd = command("build (--project p | --all)", "Answer mental model
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
 		defer cancel()
-		res, err := mental.Build(ctx, d, client, mental.Options{Project: str(cmd, "project"), All: on(cmd, "all"), Force: on(cmd, "force")})
+		res, err := mental.Build(ctx, d, client, mental.Options{
+			Project: str(cmd, "project"), All: on(cmd, "all"), Force: on(cmd, "force"),
+		})
 		if err != nil {
 			return err
 		}
@@ -130,7 +140,7 @@ var mentalBuildCmd = command("build (--project p | --all)", "Answer mental model
 		}
 		return nil
 	})
-})
+}
 
 // buildMentalAfterSummary SessionEnd worker 存好 summary 後，對該 project 做增量 mental build；
 // 只在背景 worker 內呼叫，沒有本機 DB（--remote）、沒有 LLM 或 project 沒有 mental model 時不做事，

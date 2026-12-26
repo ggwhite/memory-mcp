@@ -99,7 +99,8 @@ func (d *DB) projectContext(project string) (string, error) {
 	}
 	observations := func(project string, limit int) (lines []string) {
 		// 證據多的優先。
-		obs, err := d.queryObservations(` WHERE project = ? AND active = 1 ORDER BY proof_count DESC, id DESC LIMIT ?`, project, limit)
+		obs, err := d.queryObservations(
+			` WHERE project = ? AND active = 1 ORDER BY proof_count DESC, id DESC LIMIT ?`, project, limit)
 		keep(err)
 		for _, o := range obs {
 			lines = append(lines, ObservationLine(o, contextSnippetRunes))
@@ -111,7 +112,8 @@ func (d *DB) projectContext(project string) (string, error) {
 	}
 	hidden := 0
 	memories := func(project string, limit int, types string) (lines []string) {
-		ms, err := d.queryMemories("memories", ` WHERE m.project = ? AND m.type IN (`+types+`)`+newestFirst+` LIMIT ?`, project, limit+hidden)
+		ms, err := d.queryMemories("memories",
+			` WHERE m.project = ? AND m.type IN (`+types+`)`+newestFirst+` LIMIT ?`, project, limit+hidden)
 		keep(err)
 		for _, m := range ms {
 			if !seen[m.ID] && len(lines) < limit {

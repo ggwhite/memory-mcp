@@ -42,14 +42,16 @@ func init() {
 	rootCmd.AddCommand(recallCmd)
 }
 
-var recallCmd = command("recall", "Inject memories relevant to the current prompt (UserPromptSubmit hook)", nil, func(cmd *cobra.Command, args []string) error {
+var recallCmd = command("recall", "Inject memories relevant to the current prompt (UserPromptSubmit hook)", nil, doRecall)
+
+func doRecall(cmd *cobra.Command, args []string) error {
 	if !on(cmd, "hook") {
 		return fmt.Errorf("use --hook")
 	}
 	debug.SetGCPercent(-1) // 只活幾十毫秒、最多讀 150 份內文，回收記憶體只會拖慢使用者的訊息
 	runRecallHook(os.Stdin, os.Stdout, os.Stderr, recallTimeout, openLocalDB)
 	return nil
-})
+}
 
 type openFunc = func() (*db.DB, error)
 

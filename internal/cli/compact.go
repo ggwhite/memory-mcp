@@ -26,7 +26,9 @@ func init() {
 	rootCmd.AddCommand(compactCmd)
 }
 
-var compactCmd = command("compact", "Roll up old summaries into one summary per project and month (dry run unless --apply)", nil, func(cmd *cobra.Command, args []string) error {
+var compactCmd = command("compact", "Roll up old summaries into one summary per project and month (dry run unless --apply)", nil, doCompact)
+
+func doCompact(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("compact"); err != nil {
 		return err
 	}
@@ -79,7 +81,7 @@ var compactCmd = command("compact", "Roll up old summaries into one summary per 
 		}
 		return nil
 	})
-})
+}
 
 // printCompactPlan 列出每個要合併的群組與合計，dry run 與 --apply 都會先印。
 func printCompactPlan(groups []compact.Group) {

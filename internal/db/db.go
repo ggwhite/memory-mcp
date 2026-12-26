@@ -97,7 +97,8 @@ func Open(path string) (*DB, error) {
 	// _txlock=immediate 讓交易一開始就取得寫鎖（這裡的交易都會寫入）：先讀後寫的交易在升級成寫鎖時
 	// 若撞到別人的寫入，會不等 busy_timeout 立刻回 SQLITE_BUSY。
 	// mmap 讓 hook 這種只活幾十毫秒的 process 直接讀系統的檔案快取，不必逐頁 pread。
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=mmap_size(268435456)&_txlock=immediate", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"+
+		"&_pragma=mmap_size(268435456)&_txlock=immediate", path)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
@@ -131,10 +132,16 @@ const (
 
 // scanMemoryAnd 掃描 memoryCols 與其後的額外欄位。
 func scanMemoryAnd(rows *sql.Rows, m *Memory, extra ...any) error {
-	return rows.Scan(append([]any{&m.ID, &m.Type, &m.Content, &m.Tags, &m.Project, stamp{&m.Created}, stamp{&m.Updated}, &m.Source}, extra...)...)
+	dest := []any{
+		&m.ID, &m.Type, &m.Content, &m.Tags, &m.Project,
+		stamp{&m.Created}, stamp{&m.Updated}, &m.Source,
+	}
+	return rows.Scan(append(dest, extra...)...)
 }
 
-func scanMemory(rows *sql.Rows, m *Memory) error { return scanMemoryAnd(rows, m) }
+func scanMemory(rows *sql.Rows, m *Memory) error {
+	return scanMemoryAnd(rows, m)
+}
 
 // queryMemories 以 clause（WHERE／ORDER BY／LIMIT）查詢記憶；錯誤加上 op 前綴。
 func (d *DB) queryMemories(op, clause string, args ...any) ([]Memory, error) {
@@ -368,7 +375,8 @@ func (d *DB) MaxMemoryID(project string) (n int64, err error) {
 
 // MemoryProjects 列出有 typ 類型記憶的所有 project（含空字串），依名稱排序。
 func (d *DB) MemoryProjects(typ string) ([]string, error) {
-	out, err := collect(context.Background(), d, scanString, `SELECT DISTINCT project FROM memories WHERE type = ? ORDER BY project`, typ)
+	out, err := collect(context.Background(), d, scanString,
+		`SELECT DISTINCT project FROM memories WHERE type = ? ORDER BY project`, typ)
 	if err != nil {
 		return nil, fmt.Errorf("memory projects: %w", err)
 	}
@@ -430,7 +438,9 @@ func (d *DB) ImportBatch(memories []Memory) (int, error) {
 type UsageCounter struct{ db *sql.DB }
 
 // LLMUsage 回傳綁定此 DB 的每日 LLM 呼叫計數器。
-func (d *DB) LLMUsage() UsageCounter { return UsageCounter{db: d.db} }
+func (d *DB) LLMUsage() UsageCounter {
+	return UsageCounter{db: d.db}
+}
 
 // Incr 把 day（YYYY-MM-DD）的呼叫次數原子地加一，回傳加完後的值。
 func (c UsageCounter) Incr(day string) (n int, err error) {

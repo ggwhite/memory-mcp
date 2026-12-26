@@ -219,10 +219,12 @@ func buildPrompt(m db.MentalModel, in inputs) (string, []int64) {
 		return true
 	}
 	for _, o := range in.observations {
-		write(fmt.Sprintf("o%d observation (ev: %s): %s\n", o.ID, db.IDRefs(o.Evidence), llm.EscapeData(db.Snippet(o.Content, entryRunes))))
+		write(fmt.Sprintf("o%d observation (ev: %s): %s\n", o.ID, db.IDRefs(o.Evidence),
+			llm.EscapeData(db.Snippet(o.Content, entryRunes))))
 	}
 	for _, mem := range in.memories {
-		line := fmt.Sprintf("#%d %s %s: %s\n", mem.ID, mem.Type, mem.Created.UTC().Format("2006-01-02"), llm.EscapeData(db.Snippet(mem.Content, entryRunes)))
+		line := fmt.Sprintf("#%d %s %s: %s\n", mem.ID, mem.Type, mem.Created.UTC().Format("2006-01-02"),
+			llm.EscapeData(db.Snippet(mem.Content, entryRunes)))
 		if write(line) {
 			ids = append(ids, mem.ID)
 		}

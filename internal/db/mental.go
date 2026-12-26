@@ -47,7 +47,8 @@ func (d *DB) AddMentalModel(project, question string) (id int64, err error) {
 	if question == "" {
 		return 0, errors.New("add mental model: question is empty")
 	}
-	err = d.db.QueryRow(`INSERT INTO mental_models (project, question) VALUES (?, ?) RETURNING id`, project, question).Scan(&id)
+	err = d.db.QueryRow(
+		`INSERT INTO mental_models (project, question) VALUES (?, ?) RETURNING id`, project, question).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("add mental model: %w", err)
 	}
@@ -82,7 +83,8 @@ func (d *DB) SaveMentalModelAnswer(m MentalModel) error {
 
 // DeleteMentalModel 刪除一個 mental model（問題與答案都是衍生資料，不保留）。
 func (d *DB) DeleteMentalModel(id int64) error {
-	return d.execOne("delete mental model", fmt.Sprintf("m%d not found", id), `DELETE FROM mental_models WHERE id = ?`, id)
+	return d.execOne("delete mental model", fmt.Sprintf("m%d not found", id),
+		`DELETE FROM mental_models WHERE id = ?`, id)
 }
 
 // mentalModelLines context 用的行：「**Q:** 問題」接著答案的每個非空行，各行依 n 裁切。

@@ -45,7 +45,9 @@ func syncObIndex(ctx context.Context, full bool) (st obindex.Stats, err error) {
 	return st, err
 }
 
-var obIndexCmd = command("ob-index", "Sync Obsidian note bodies into the local search index (incremental)", cobra.NoArgs, func(cmd *cobra.Command, args []string) error {
+var obIndexCmd = command("ob-index", "Sync Obsidian note bodies into the local search index (incremental)", cobra.NoArgs, doObIndex)
+
+func doObIndex(cmd *cobra.Command, args []string) error {
 	st, err := syncObIndex(context.Background(), on(cmd, "full"))
 	if err != nil {
 		return err
@@ -54,9 +56,11 @@ var obIndexCmd = command("ob-index", "Sync Obsidian note bodies into the local s
 	return output(map[string]any{"scanned": st.Scanned, "updated": st.Updated, "deleted": st.Deleted, "ms": ms}, func() {
 		fmt.Printf("scanned=%d updated=%d deleted=%d ms=%d\n", st.Scanned, st.Updated, st.Deleted, ms)
 	})
-})
+}
 
-var obSearchCmd = command("ob-search <query>", "Search Obsidian note bodies (run ob-index first)", cobra.MinimumNArgs(1), func(cmd *cobra.Command, args []string) error {
+var obSearchCmd = command("ob-search <query>", "Search Obsidian note bodies (run ob-index first)", cobra.MinimumNArgs(1), doObSearch)
+
+func doObSearch(cmd *cobra.Command, args []string) error {
 	return withVault(func(d *db.DB, _, display string) error {
 		hits, err := d.ObSearch(context.Background(), strings.Join(args, " "), num(cmd, "limit"), obindex.ExcludeFromEnv())
 		if err != nil {
@@ -72,7 +76,7 @@ var obSearchCmd = command("ob-search <query>", "Search Obsidian note bodies (run
 			fmt.Print(db.FormatObHits(hits))
 		})
 	})
-})
+}
 
 // syncObIndexHook SessionStart 時在 budget 內增量同步筆記內文索引；設定 --remote、vault 不存在或任何錯誤都靜默略過。
 // 逾時時已提交的批次保留，下次再補。

@@ -52,10 +52,25 @@ func command(use, short string, args cobra.PositionalArgs, run runFunc) *cobra.C
 }
 
 // 以下讀取已註冊的 flag；名稱都是常數，不會讀不到。
-func str(cmd *cobra.Command, name string) string  { v, _ := cmd.Flags().GetString(name); return v }
-func num(cmd *cobra.Command, name string) int     { v, _ := cmd.Flags().GetInt(name); return v }
-func on(cmd *cobra.Command, name string) bool     { v, _ := cmd.Flags().GetBool(name); return v }
-func dec(cmd *cobra.Command, name string) float64 { v, _ := cmd.Flags().GetFloat64(name); return v }
+func str(cmd *cobra.Command, name string) string {
+	v, _ := cmd.Flags().GetString(name)
+	return v
+}
+
+func num(cmd *cobra.Command, name string) int {
+	v, _ := cmd.Flags().GetInt(name)
+	return v
+}
+
+func on(cmd *cobra.Command, name string) bool {
+	v, _ := cmd.Flags().GetBool(name)
+	return v
+}
+
+func dec(cmd *cobra.Command, name string) float64 {
+	v, _ := cmd.Flags().GetFloat64(name)
+	return v
+}
 
 func defaultDBPath() string {
 	home, _ := os.UserHomeDir()

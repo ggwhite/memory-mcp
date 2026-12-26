@@ -124,7 +124,8 @@ func (o *OpenAI) Model(t Tier) string { return pickModel(t, o.CheapModel, o.Synt
 
 // post 補上模型與 token 上限後以 tier 預設逾時 POST body，並把 2xx 回應解到 out；
 // 非 2xx 回傳含 status 與部分 body 的錯誤。
-func (e *endpoint) post(ctx context.Context, r Request, path string, headers map[string]string, body chatRequest, out any) error {
+func (e *endpoint) post(ctx context.Context, r Request, path string,
+	headers map[string]string, body chatRequest, out any) error {
 	ctx, cancel := withTierTimeout(ctx, r.Tier)
 	defer cancel()
 	body.Model, body.MaxTokens = pickModel(r.Tier, e.CheapModel, e.SynthModel), maxTokens(r)
@@ -132,7 +133,8 @@ func (e *endpoint) post(ctx context.Context, r Request, path string, headers map
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(e.BaseURL, "/")+path, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimSuffix(e.BaseURL, "/")+path, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("request: %w", err)
 	}

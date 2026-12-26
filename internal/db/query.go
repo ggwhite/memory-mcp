@@ -85,7 +85,9 @@ func collect[T any](ctx context.Context, d *DB, scan func(*sql.Rows, *T) error, 
 	return out, rows.Err()
 }
 
-func scanString(rows *sql.Rows, s *string) error { return rows.Scan(s) }
+func scanString(rows *sql.Rows, s *string) error {
+	return rows.Scan(s)
+}
 
 // execOne 執行應該剛好影響一筆的寫入；沒有影響任何列時回 "op: notFound"。
 func (d *DB) execOne(op, notFound, query string, args ...any) error {

@@ -43,7 +43,9 @@ func oneScope(cmd *cobra.Command, name string) error {
 	return nil
 }
 
-var consolidateCmd = command("consolidate", "Merge near-duplicate memories into observations (plan only unless --apply)", nil, func(cmd *cobra.Command, args []string) error {
+var consolidateCmd = command("consolidate", "Merge near-duplicate memories into observations (plan only unless --apply)", nil, doConsolidate)
+
+func doConsolidate(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("consolidate"); err != nil {
 		return err
 	}
@@ -88,7 +90,8 @@ var consolidateCmd = command("consolidate", "Merge near-duplicate memories into 
 		if err != nil {
 			return err
 		}
-		backup, err := compact.WriteJSONBackup(backupDir(), "consolidate-"+time.Now().Format("20060102-150405"), consolidateBackupPayload(before, res.Proposals))
+		backup, err := compact.WriteJSONBackup(backupDir(), "consolidate-"+time.Now().Format("20060102-150405"),
+			consolidateBackupPayload(before, res.Proposals))
 		if err != nil {
 			return err
 		}
@@ -104,7 +107,7 @@ var consolidateCmd = command("consolidate", "Merge near-duplicate memories into 
 		fmt.Fprintf(out, "Wrote %d observations\n", len(ids))
 		return nil
 	})
-})
+}
 
 // consolidateBackupPayload 組備份內容；沒有既有 observation 時寫 [] 而不是 null。
 func consolidateBackupPayload(before, proposals []db.Observation) map[string]any {
@@ -120,16 +123,20 @@ func printConsolidatePlan(out io.Writer, res consolidate.Result) {
 			label = fmt.Sprintf("o%d refine", p.ID)
 			refined++
 		}
-		fmt.Fprintf(out, "%s %s: %s ×%d %s %s (ev: %s)\n", p.Project, p.Type, label, p.ProofCount, p.Source, db.Snippet(p.Content, 120), db.IDRefs(p.Evidence))
+		fmt.Fprintf(out, "%s %s: %s ×%d %s %s (ev: %s)\n", p.Project, p.Type, label, p.ProofCount, p.Source,
+			db.Snippet(p.Content, 120), db.IDRefs(p.Evidence))
 	}
 	for _, f := range res.Failures {
-		fmt.Fprintf(out, "%s %s: skipped %s: %v\n", f.Cluster.Project, f.Cluster.Type, db.IDRefs(f.Cluster.IDs()), f.Err)
+		fmt.Fprintf(out, "%s %s: skipped %s: %v\n", f.Cluster.Project, f.Cluster.Type,
+			db.IDRefs(f.Cluster.IDs()), f.Err)
 	}
 	fmt.Fprintf(out, "Total: %d proposed (%d new, %d refine), %d unchanged, %d rejected, %d failed\n",
 		len(res.Proposals), len(res.Proposals)-refined, refined, res.Unchanged, res.Rejected, len(res.Failures))
 }
 
-var observationListCmd = command("list", "List active observations", nil, func(cmd *cobra.Command, args []string) error {
+var observationListCmd = command("list", "List active observations", nil, doObservationList)
+
+func doObservationList(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("observation list"); err != nil {
 		return err
 	}
@@ -146,9 +153,11 @@ var observationListCmd = command("list", "List active observations", nil, func(c
 			}
 		})
 	})
-})
+}
 
-var observationDeleteCmd = command("delete <id>", "Deactivate an observation (accepts 3 or o3); its evidence memories show in context again", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var observationDeleteCmd = command("delete <id>", "Deactivate an observation (accepts 3 or o3); its evidence memories show in context again", cobra.ExactArgs(1), doObservationDelete)
+
+func doObservationDelete(cmd *cobra.Command, args []string) error {
 	if err := refuseRemote("observation delete"); err != nil {
 		return err
 	}
@@ -163,4 +172,4 @@ var observationDeleteCmd = command("delete <id>", "Deactivate an observation (ac
 		fmt.Fprintf(cmd.OutOrStdout(), "Deactivated o%d (evidence memories show in context again)\n", id)
 		return nil
 	})
-})
+}

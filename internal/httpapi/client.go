@@ -101,7 +101,9 @@ func limitParam(n int) string {
 	return strconv.Itoa(n)
 }
 
-func memoryPath(id int64) string { return "/v1/memories/" + strconv.FormatInt(id, 10) }
+func memoryPath(id int64) string {
+	return "/v1/memories/" + strconv.FormatInt(id, 10)
+}
 
 // Store 見 db.Store。
 func (c *Client) Store(mem *db.Memory) (int64, error) {
@@ -195,4 +197,6 @@ func (c *Client) ImportBatch(memories []db.Memory) (int, error) {
 }
 
 // Close 遠端 Client 沒有本機連線需要關閉。
-func (c *Client) Close() error { return nil }
+func (c *Client) Close() error {
+	return nil
+}

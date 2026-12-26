@@ -153,7 +153,8 @@ func (d *DB) ObSearch(ctx context.Context, query string, limit int, excludePrefi
 	}
 	from, args := `ob_notes n ORDER BY n.path`, []any(nil)
 	if len(long) > 0 {
-		from, args = `ob_notes_fts f JOIN ob_notes n ON n.id = f.rowid WHERE ob_notes_fts MATCH ? ORDER BY f.rank`, []any{ftsPhrases(long, " ")}
+		from = `ob_notes_fts f JOIN ob_notes n ON n.id = f.rowid WHERE ob_notes_fts MATCH ? ORDER BY f.rank`
+		args = []any{ftsPhrases(long, " ")}
 	}
 	found := 0
 	out, err := collect(ctx, d, func(rows *sql.Rows, h *ObHit) error {

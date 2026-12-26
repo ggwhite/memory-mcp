@@ -59,7 +59,8 @@ func llmStatus(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "disabled: %s\n", llm.DisabledReason(os.Getenv))
 		return nil
 	}
-	fmt.Fprintf(out, "provider: %s\ncheap: %s\nsynth: %s\n", c.Name(), llm.ModelFor(c, llm.TierCheap), llm.ModelFor(c, llm.TierSynth))
+	fmt.Fprintf(out, "provider: %s\ncheap: %s\nsynth: %s\n", c.Name(),
+		llm.ModelFor(c, llm.TierCheap), llm.ModelFor(c, llm.TierSynth))
 	limit, err := llm.DailyLimit(os.Getenv)
 	if err != nil {
 		return err

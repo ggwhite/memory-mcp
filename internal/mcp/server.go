@@ -191,7 +191,9 @@ func (s *Server) handleList(_ context.Context, req gomcp.CallToolRequest) (*gomc
 	if limit <= 0 {
 		limit = 10
 	}
-	return result(s.db.List(db.ListOptions{Type: req.GetString("type", ""), Limit: limit, Since: req.GetString("since", "")}))
+	return result(s.db.List(db.ListOptions{
+		Type: req.GetString("type", ""), Limit: limit, Since: req.GetString("since", ""),
+	}))
 }
 
 // handleDelete 處理 memory_delete tool 呼叫。

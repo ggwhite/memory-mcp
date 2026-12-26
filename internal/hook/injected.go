@@ -56,10 +56,14 @@ func setOf[T comparable](items []T) map[T]bool {
 }
 
 // LoadInjected 讀取 session 已注入的記憶 id。
-func LoadInjected(sessionID string) map[int64]bool { return setOf(loadState(sessionID).IDs) }
+func LoadInjected(sessionID string) map[int64]bool {
+	return setOf(loadState(sessionID).IDs)
+}
 
 // LoadInjectedNotes 讀取 session 已注入的筆記路徑。
-func LoadInjectedNotes(sessionID string) map[string]bool { return setOf(loadState(sessionID).Notes) }
+func LoadInjectedNotes(sessionID string) map[string]bool {
+	return setOf(loadState(sessionID).Notes)
+}
 
 // AddInjected 把記憶 id 與筆記路徑併入 session 狀態檔；session_id 為空或沒有新項目時不做事。
 func AddInjected(sessionID string, ids []int64, notes ...string) error {

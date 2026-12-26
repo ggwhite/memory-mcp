@@ -86,9 +86,13 @@ func windows(run []rune, n int) []window {
 	return out
 }
 
-func isCJK(r rune) bool { return unicode.Is(unicode.Han, r) }
+func isCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r)
+}
 
-func isWordRune(r rune) bool { return r < 0x2E80 && (unicode.IsLetter(r) || unicode.IsDigit(r)) }
+func isWordRune(r rune) bool {
+	return r < 0x2E80 && (unicode.IsLetter(r) || unicode.IsDigit(r))
+}
 
 // recallSegments 把訊息切成英數連續段與 CJK 連續段（轉小寫），其他字元當分隔。
 func recallSegments(prompt string) []recallSegment {
@@ -151,7 +155,9 @@ func recallTermsFor(prompt string, parts []string) []string {
 	}
 	head := termsOf(parts[0], recallMaxTerms)
 	reserved := head[:min(len(head), recallMaxTerms/2)]
-	tail := slices.DeleteFunc(termsOf(parts[1], recallMaxTerms*2), func(t string) bool { return slices.Contains(reserved, t) })
+	tail := slices.DeleteFunc(termsOf(parts[1], recallMaxTerms*2), func(t string) bool {
+		return slices.Contains(reserved, t)
+	})
 	nt := min(len(tail), recallMaxTerms-len(reserved))
 	nh := min(len(head), recallMaxTerms-nt)
 	return uniq(slices.Concat(head[:nh], tail[len(tail)-nt:]))

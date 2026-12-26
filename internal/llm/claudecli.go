@@ -29,7 +29,8 @@ func (c *ClaudeCLI) Complete(ctx context.Context, req Request) (string, error) {
 	if req.System != "" {
 		prompt = req.System + "\n\n" + prompt
 	}
-	cmd := exec.CommandContext(ctx, cmp.Or(c.Command, "claude"), "-p", "--model", c.Model(req.Tier), "--no-session-persistence", "--tools", "", "--strict-mcp-config")
+	cmd := exec.CommandContext(ctx, cmp.Or(c.Command, "claude"), "-p", "--model", c.Model(req.Tier),
+		"--no-session-persistence", "--tools", "", "--strict-mcp-config")
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = append(childEnv(os.Environ()), hook.SummarizingEnv+"=1")
 	out, err := cmd.Output()

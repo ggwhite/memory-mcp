@@ -49,7 +49,9 @@ func init() {
 	rootCmd.AddCommand(summarizeCmd)
 }
 
-var summarizeCmd = command("summarize", "Auto-summarize a Claude Code session into a summary memory (SessionEnd hook)", nil, func(cmd *cobra.Command, args []string) error {
+var summarizeCmd = command("summarize", "Auto-summarize a Claude Code session into a summary memory (SessionEnd hook)", nil, doSummarize)
+
+func doSummarize(cmd *cobra.Command, args []string) error {
 	if file := str(cmd, "worker"); file != "" {
 		runSummarizeWorker(file)
 		return nil
@@ -63,7 +65,7 @@ var summarizeCmd = command("summarize", "Auto-summarize a Claude Code session in
 		}
 	}
 	return nil
-})
+}
 
 // summarizeLLM 建立 SessionEnd worker 用的 LLM client，測試時替換成假實作。
 var summarizeLLM = resolveLLM

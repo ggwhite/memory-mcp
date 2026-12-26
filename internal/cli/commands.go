@@ -51,10 +51,13 @@ func init() {
 	serveCmd.Flags().String("http", "", "listen on this addr as an HTTP MCP server (e.g. 127.0.0.1:8766); empty = stdio")
 	serveCmd.Flags().String("http-api", "", "listen on this addr as a REST JSON API server (always local DB, for --remote clients to connect to)")
 
-	rootCmd.AddCommand(storeCmd, searchCmd, listCmd, deleteCmd, updateCmd, statsCmd, exportCmd, importCmd, serveCmd, contextCmd, reindexCmd, getCmd, timelineCmd)
+	rootCmd.AddCommand(storeCmd, searchCmd, listCmd, deleteCmd, updateCmd, statsCmd, exportCmd, importCmd,
+		serveCmd, contextCmd, reindexCmd, getCmd, timelineCmd)
 }
 
-var storeCmd = command("store <content>", "Store a new memory", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var storeCmd = command("store <content>", "Store a new memory", cobra.ExactArgs(1), doStore)
+
+func doStore(cmd *cobra.Command, args []string) error {
 	mem := &db.Memory{Type: str(cmd, "type"), Content: args[0], Tags: str(cmd, "tags"), Project: str(cmd, "project")}
 	if err := db.CheckProject(mem.Type, mem.Project); err != nil {
 		return err
@@ -82,7 +85,7 @@ var storeCmd = command("store <content>", "Store a new memory", cobra.ExactArgs(
 			}
 		})
 	})
-})
+}
 
 // printFull 逐筆印全文，中間空一行。
 func printFull(memories []db.Memory) {
@@ -94,7 +97,9 @@ func printFull(memories []db.Memory) {
 	}
 }
 
-var searchCmd = command("search <query>", "Search memories with FTS5", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var searchCmd = command("search <query>", "Search memories with FTS5", cobra.ExactArgs(1), doSearch)
+
+func doSearch(cmd *cobra.Command, args []string) error {
 	return withStore(func(d db.Store) error {
 		results, err := d.Search(db.SearchOptions{
 			Query: args[0], Type: str(cmd, "type"), Limit: num(cmd, "limit"), Since: str(cmd, "since"), Until: str(cmd, "until"),
@@ -115,9 +120,11 @@ var searchCmd = command("search <query>", "Search memories with FTS5", cobra.Exa
 			}
 		})
 	})
-})
+}
 
-var listCmd = command("list", "List memories", nil, func(cmd *cobra.Command, args []string) error {
+var listCmd = command("list", "List memories", nil, doList)
+
+func doList(cmd *cobra.Command, args []string) error {
 	return withStore(func(d db.Store) error {
 		memories, err := d.List(db.ListOptions{Type: str(cmd, "type"), Limit: num(cmd, "limit"), Since: str(cmd, "since")})
 		if err != nil {
@@ -125,9 +132,11 @@ var listCmd = command("list", "List memories", nil, func(cmd *cobra.Command, arg
 		}
 		return output(memories, func() { printFull(memories) })
 	})
-})
+}
 
-var getCmd = command("get <id>...", "Show full content of memories by id", cobra.MinimumNArgs(1), func(cmd *cobra.Command, args []string) error {
+var getCmd = command("get <id>...", "Show full content of memories by id", cobra.MinimumNArgs(1), doGet)
+
+func doGet(cmd *cobra.Command, args []string) error {
 	ids, err := db.ParseIDs(strings.Join(args, " "))
 	if err != nil {
 		return err
@@ -150,9 +159,11 @@ var getCmd = command("get <id>...", "Show full content of memories by id", cobra
 			}
 		})
 	})
-})
+}
 
-var timelineCmd = command("timeline <id>", "Show memories before and after a memory in the same project", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var timelineCmd = command("timeline <id>", "Show memories before and after a memory in the same project", cobra.ExactArgs(1), doTimeline)
+
+func doTimeline(cmd *cobra.Command, args []string) error {
 	id, err := parseID(args[0])
 	if err != nil {
 		return err
@@ -164,15 +175,19 @@ var timelineCmd = command("timeline <id>", "Show memories before and after a mem
 		}
 		return output(memories, func() { fmt.Println(strings.Join(db.TimelineLines(memories, id, 80), "\n")) })
 	})
-})
+}
 
-var deleteCmd = command("delete <id>", "Delete a memory by ID", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var deleteCmd = command("delete <id>", "Delete a memory by ID", cobra.ExactArgs(1), doDelete)
+
+func doDelete(cmd *cobra.Command, args []string) error {
 	return change(args[0], "deleted", "Deleted", func(d db.Store, id int64) error { return d.Delete(id) })
-})
+}
 
-var updateCmd = command("update <id> <content>", "Update a memory's content", cobra.ExactArgs(2), func(cmd *cobra.Command, args []string) error {
+var updateCmd = command("update <id> <content>", "Update a memory's content", cobra.ExactArgs(2), doUpdate)
+
+func doUpdate(cmd *cobra.Command, args []string) error {
 	return change(args[0], "updated", "Updated", func(d db.Store, id int64) error { return d.Update(id, args[1]) })
-})
+}
 
 // change 對單一記憶執行 fn 並印出結果。
 func change(arg, key, verb string, fn func(d db.Store, id int64) error) error {
@@ -188,7 +203,9 @@ func change(arg, key, verb string, fn func(d db.Store, id int64) error) error {
 	})
 }
 
-var statsCmd = command("stats", "Show memory statistics", nil, func(cmd *cobra.Command, args []string) error {
+var statsCmd = command("stats", "Show memory statistics", nil, doStats)
+
+func doStats(cmd *cobra.Command, args []string) error {
 	return withStore(func(d db.Store) error {
 		s, err := d.Stats()
 		if err != nil {
@@ -205,9 +222,11 @@ var statsCmd = command("stats", "Show memory statistics", nil, func(cmd *cobra.C
 			}
 		})
 	})
-})
+}
 
-var exportCmd = command("export", "Export all memories as JSON", nil, func(cmd *cobra.Command, args []string) error {
+var exportCmd = command("export", "Export all memories as JSON", nil, doExport)
+
+func doExport(cmd *cobra.Command, args []string) error {
 	return withStore(func(d db.Store) error {
 		memories, err := d.ExportAll()
 		if err != nil {
@@ -215,9 +234,11 @@ var exportCmd = command("export", "Export all memories as JSON", nil, func(cmd *
 		}
 		return printJSON(memories)
 	})
-})
+}
 
-var importCmd = command("import <file>", "Import memories from JSON file", cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+var importCmd = command("import <file>", "Import memories from JSON file", cobra.ExactArgs(1), doImport)
+
+func doImport(cmd *cobra.Command, args []string) error {
 	data, err := os.ReadFile(args[0])
 	if err != nil {
 		return fmt.Errorf("read file: %w", err)
@@ -236,9 +257,11 @@ var importCmd = command("import <file>", "Import memories from JSON file", cobra
 		}
 		return output(map[string]int{"imported": n}, func() { fmt.Printf("Imported %d memories\n", n) })
 	})
-})
+}
 
-var serveCmd = command("serve", "Start MCP server (stdio by default, or HTTP with --http)", nil, func(cmd *cobra.Command, args []string) error {
+var serveCmd = command("serve", "Start MCP server (stdio by default, or HTTP with --http)", nil, doServe)
+
+func doServe(cmd *cobra.Command, args []string) error {
 	// --http-api 是給其他機器用 --remote 連過來的中央伺服器模式，
 	// 一定操作本機 DB，不會再往外轉發。
 	if addr := str(cmd, "http-api"); addr != "" {
@@ -253,9 +276,11 @@ var serveCmd = command("serve", "Start MCP server (stdio by default, or HTTP wit
 		}
 		return mcpserver.ServeStdio(srv)
 	})
-})
+}
 
-var contextCmd = command("context", "Show a bounded memory digest for context injection", nil, func(cmd *cobra.Command, args []string) error {
+var contextCmd = command("context", "Show a bounded memory digest for context injection", nil, doContext)
+
+func doContext(cmd *cobra.Command, args []string) error {
 	if on(cmd, "hook") {
 		runContextHook()
 		return nil
@@ -270,9 +295,11 @@ var contextCmd = command("context", "Show a bounded memory digest for context in
 		fmt.Print(summary)
 		return nil
 	})
-})
+}
 
-var reindexCmd = command("reindex", "Backfill or refresh semantic search embeddings for stored memories", nil, func(cmd *cobra.Command, args []string) error {
+var reindexCmd = command("reindex", "Backfill or refresh semantic search embeddings for stored memories", nil, doReindex)
+
+func doReindex(cmd *cobra.Command, args []string) error {
 	if remoteURL() != "" {
 		return fmt.Errorf("reindex only operates on the local database, not --remote")
 	}
@@ -294,4 +321,4 @@ var reindexCmd = command("reindex", "Backfill or refresh semantic search embeddi
 		fmt.Fprintf(cmd.ErrOrStderr(), "reindex: %d failed, first error: %v\n", stats.Failed, stats.FirstErr)
 		return nil
 	})
-})
+}
